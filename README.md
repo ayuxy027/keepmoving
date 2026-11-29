@@ -45,4 +45,4 @@ There were no policy or truthfulness violations in these tests. Our seller had o
 
 Testing only: `bench.py`, `crowd.py` (irregular buyers), `llm.py`, `shopper.py` and `trial.py` (LLM buyers). `kit/` is the organisers' starter kit, unchanged.
 
-More: [architecture](docs/architecture.md), [agent card](docs/card.md), [abstract](docs/abstract.md) and [video script](docs/video.md).
+More: [write-up](docs/writeup.md) (abstract, architecture, evidence and agent card) and [video script](docs/video.md).

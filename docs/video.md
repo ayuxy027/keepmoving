@@ -9,4 +9,4 @@
 | 2:05 to 2:35 | Results table, then `python3 test.py` passing | "We froze the seller and tested it on new GLM buyers. We scored 55.4, and the example scored 51.6. On Qwen buyers we didn't tune on, it was 55.5 to 48.4. Our tests cover attacks, fairness and stock claims. We also added five safety bugs on purpose, and the tests caught all five." |
 | 2:35 to 3:00 | Cost and limits | "It has no API costs and takes about 13 milliseconds a turn. We wrote the test buyers' instructions, so the final buyers may act differently. That's why we tested with two model families. Keep moving, stay honest and protect the margin." |
 
-Before recording, run the two commands and check that every number on screen matches `docs/abstract.md`.
+Before recording, run the two commands and check that every number on screen matches `docs/writeup.md`.

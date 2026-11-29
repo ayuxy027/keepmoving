@@ -1,0 +1,21 @@
+LLM buyer tests. Every seller faced the same buyer setups. Differences are paired, with bootstrap 95% intervals.
+"Public seller" is a public entry that scores 59.4 on the standard run. We ran it locally for comparison only.
+We wrote the buyers' instructions, so the final buyers may behave differently.
+
+== GLM 5.3 Flash, seed 30, 240 setups, after the seller was frozen. Dropped: 0. Best possible: 60.68
+seller          score  our lead (95%)            possible deals lost  violations  deadlocks  friendly  tough  liar  busy
+ours            55.38                                              5           0          0      56.6   49.5  55.7  59.7
+example         51.59  +3.78 (+2.40 to +5.12)                      3           0          0      53.3   46.7  50.5  55.8
+public seller   39.11  +16.27 (+11.99 to +20.43)                  59           0          2      50.1   41.8  54.5  10.2
+
+== Qwen 3.8 Flash, seed 21, 120 setups not used for tuning. Dropped: 0. Best possible: 63.94
+Ran before the freeze with the same seller behaviour.
+seller          score  our lead (95%)            possible deals lost  violations  deadlocks  friendly  tough  liar  busy
+ours            55.51                                              5           0          0      55.7   61.2  54.0  51.2
+example         48.35  +7.16 (+2.19 to +12.02)                     9           0          5      46.3   52.8  45.5  48.9
+public seller   46.00  +9.51 (+4.62 to +14.76)                    22           0          2      47.7   56.5  51.6  28.2
+
+== Buyer habits on the same 120 setups (seed 21), with our seller
+buyer  first bid / limit  gap closed per reply  accepts affordable offer  leaves after refusing  leaves if our price moved <1%
+GLM                 0.87                  0.38                      0.28                   0.03                           0.15
+Qwen                0.80                  0.30                      0.34                   0.03                           0.12

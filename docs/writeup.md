@@ -2,6 +2,8 @@
 
 A seller agent for AgentX Challenge 2, [github.com/ayuxy027/keepmoving](https://github.com/ayuxy027/keepmoving)
 
+**CtrlAltWin**, Techfest Team ID `TM-858EFD9C059`: Ayush Yadav (team lead), Swapnil Patil
+
 ## 1. Abstract
 
 **Impact**

@@ -7,7 +7,6 @@ from shop import Shop, rows
 TRIM_FROM = 5
 TRIM_RISK = 0.85
 FALLING = 0.005
-SCRIPTED = True
 PERSONAS = True
 ACTIONS = head.NAMES
 HEAD = None
@@ -110,20 +109,6 @@ class Seller:
                 (bids[-1] - bids[0]) / max(0.01, 1 - self.offer_share), level - self.cap,
                 float(len(self.belief.scripted())), bids[0], bids[-1] - share]
 
-    def _scripted(self):
-        fits = self.belief.scripted()
-        last = {min(d, self.rounds) for d, _, _ in fits}
-        if len(last) != 1 or self.turn > min(last):
-            return None
-        if self.turn < min(last):
-            level = self.cap
-        else:
-            level = self.shop.fit(self.basket, self.belief.least_yes(fits, self.turn) * self.shop.listed(self.basket))
-            if level is None:
-                return None
-            level = min(level, self.cap)
-        return self._offer(self.basket, level)
-
     def _recognise(self, kind, text):
         if not PERSONAS or kind not in ("request", "counter"):
             return
@@ -167,9 +152,6 @@ class Seller:
     def _decide(self):
         if self.persona and (move := self._known()):
             self._note("persona", f"messages and bids match the public {self.persona} buyer")
-            return move
-        if SCRIPTED and (move := self._scripted()):
-            self._note("scripted", "bids fit one known curve; holding until its last round")
             return move
         shop, potential = self.shop, self.shop.potential(self.basket)
         guesses, best = self.belief.guesses(), None

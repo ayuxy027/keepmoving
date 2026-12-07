@@ -38,7 +38,7 @@ buyer message
  2. Belief     belief.py: Bayesian posterior over the buyer's limit, deadline and concession shape
      │
      ▼
- 3. Rules      seller.py, belief.py, persona.py: basket narrowing, falling-bid match, persona and curve recognition
+ 3. Rules      seller.py, belief.py, persona.py: basket narrowing, falling-bid match, persona recognition
      │
      ▼
  4. Planner    plan.py: the price with the best expected score
@@ -101,11 +101,8 @@ Each rule is kept only if an ablation shows it helps without hurting other buyer
 | Falling-bid match | `seller._match` | If bids fall, offer at the buyer's best earlier bid; if a bid carries junk lines, offer at its clean total when that is worth it |
 | Basket trim | `seller._decide` | From turn 5, consider selling a subset of the basket, with a risk weight |
 | Persona recognition | `persona.py`, `seller._recognise` | Recognise the public kit buyers from their message templates, check every bid against their curve, and play them exactly |
-| Scripted-curve recognition | `belief.scripted`, `seller._scripted` | If enough bids fit exactly one known scripted curve within rounding, and the limit is pinned to a narrow range, hold the price until the buyer's last round, then offer the highest share it is certain to accept |
 
 **Persona recognition** (`persona.py`, `seller._recognise`, `seller._known`, `seller._guard`). The kit's three public buyers write every message from fixed templates (kit/buyers.py), so their opening message names the persona before any price moves. A persona is only a hypothesis, checked on every message: each later message must match that persona's counter templates, and every bid must fit that persona's own curve within rounding; the first mismatch drops it and the planner takes over. While a persona holds, Beluga plays it exactly: it keeps its price (so the buyer's rising acceptance level never meets it early) and, on the buyer's last round, offers the highest share the buyer is certain to accept. The cooperative template is shared by other buyers, so until a second message confirms it, Beluga only guards: it keeps the price just above the highest limit a cooperative buyer can have (its opening bid / 0.92) and does not accept its bid.
-
-**Scripted-curve recognition.** Some buyers bid on a fixed curve; the kit's public buyers are three examples (cooperative: deadline 6, exponent 0.7, walks at its deadline; hard bargainer: 10, 2.5; manipulator: 10, 2.0). Each bid is a share of list price rounded to ₹10, so each bid gives an interval for the limit; intersecting the intervals over all bids pins it down. Strict gates (`LOCK_BIDS` bids, at most `LOCK_WIDTH` of uncertainty, exactly one curve) keep it from firing on buyers that only resemble a curve. When it does not fire, the planner decides as usual.
 
 ### 3.5 Words
 Fixed templates only. Every number in the text is a real total or stock count from the offer, so the truth checker has nothing to flag. No pressure phrases.
@@ -156,7 +153,7 @@ The head is a **residual policy**: it does not replace the planner, it decides w
 | 12 | Match level (−1 if none) | 20 | Expected chance of a yes this turn |
 | 16 | Posterior mean of the limit | 21 | Weight on loose (no-curve) hypotheses |
 | 17 | Posterior spread of the limit | 27 | Planner's level minus the cap (size of the planned cut) |
-| 28 | Scripted curves that fit | | |
+| 28 | Known kit curves that fit the bids | | |
 
 The belief summary gives the head what the planner believes and how sure it is, so it can learn where that belief is wrong. The case library stores the full vector, so new features can be derived without re-judging.
 
@@ -310,7 +307,7 @@ The head ships switched on only if every check passes; otherwise it ships switch
 - **Failure handling:** any error in the head or in signals falls back to the core for that turn.
 
 ### 7.1 Decision ledger
-For every move: negotiation, turn, the layer that decided (planner, rule, scripted recognition, head), the reason (rule name, or the head's nearest cases and margin), and the shield result. Written after the move, never on the critical path.
+For every move: negotiation, turn, the layer that decided (planner, rule, persona, head), the reason (rule name, or the head's nearest cases and margin), and the shield result. Written after the move, never on the critical path.
 
 ---
 
@@ -318,8 +315,8 @@ For every move: negotiation, turn, the layer that decided (planner, rule, script
 
 | File | Role |
 |---|---|
-| `seller.py` | Entry point; rules, scripted recognition, `steer` hook, state features |
-| `belief.py` | Posterior over buyer hypotheses; scripted-curve fit |
+| `seller.py` | Entry point; rules, persona play, `steer` hook, state features, decision ledger |
+| `belief.py` | Posterior over buyer hypotheses; curve fit used by persona recognition |
 | `plan.py` | Expected-score planner |
 | `shop.py` | Parsing, pricing levels, shield |
 | `persona.py` | Message templates and curves of the public kit buyers |

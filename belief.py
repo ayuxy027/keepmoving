@@ -57,13 +57,13 @@ class Belief:
             return 0.6 if turn >= g.deadline else QUITS
         return min(0.6, DRIFTS + 0.12 * self.repeats)
 
-    def scripted(self):
-        """Kit curves (deadline, exponent, lowest limit) that every bid fits within its rounding."""
-        if len(self.bids) < LOCK_BIDS or self.bids[0][0] != 0:
+    def scripted(self, curves=KIT, need=LOCK_BIDS, width=LOCK_WIDTH, unique=True):
+        """Curves (deadline, exponent, lowest limit) that every bid fits within its rounding."""
+        if len(self.bids) < need or not self.bids or self.bids[0][0] != 0:
             return []
         _, start, slack = self.bids[0]
         out = []
-        for deadline, exponent in KIT:
+        for deadline, exponent in curves:
             low, high = start, 1.0
             for turn, share, error in self.bids[1:]:
                 x = min(1.0, turn / deadline) ** exponent
@@ -71,9 +71,9 @@ class Belief:
                     return []
                 room = error + slack * (1 - x)
                 low, high = max(low, start + (share - start - room) / x), min(high, start + (share - start + room) / x)
-            if low <= high and high - low <= LOCK_WIDTH:
+            if low <= high and high - low <= width:
                 out.append((deadline, exponent, low))
-        return out if len(out) == 1 else []
+        return out if len(out) == 1 or not unique else []
 
     def least_yes(self, fits, turn):
         """The highest share every fitting kit buyer is sure to accept at this turn."""

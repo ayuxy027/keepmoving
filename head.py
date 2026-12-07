@@ -12,10 +12,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 NAMES = ("plan", "down5", "down10", "down20", "down35", "down50", "match", "accept", "walk", "hold", "floor")
+GROUP = (0, 1, 1, 2, 2, 2, 3, 4, 5, 6, 7)
 
 
 class Memory:
-    def __init__(self, db, k, agree, reach, splits=("train", "validation")):
+    def __init__(self, db, k, agree, reach, last=True, grouped=False, splits=("train", "validation")):
         rows = sqlite3.connect(f"file:{db}?mode=ro", uri=True).execute(
             f"select features, label, buyer, seed, neg, turn, gains from cases where label >= 0 and split in "
             f"({','.join('?' * len(splits))})", splits).fetchall()
@@ -28,7 +29,7 @@ class Memory:
         for i, x in enumerate(X):
             self.rounds.setdefault(round(x[0] * 10), []).append(i)
         self.cases = [(r[1], f"{r[2]} seed {r[3]} {r[4]} turn {r[5]}", json.loads(r[6])) for r in rows]
-        self.k, self.agree, self.reach = k, agree, reach
+        self.k, self.agree, self.reach, self.last, self.grouped = k, agree, reach, last, grouped
 
     def _scale(self, x):
         return [(v - m) / s for v, m, s in zip(x, self.mean, self.std)]
@@ -54,10 +55,14 @@ class Memory:
 
     def pick(self, state, allowed):
         """(move, reason): the nearest cases' majority move, or 0 when they are too far or disagree."""
+        if state[0] >= 1 and not self.last:
+            return 0, "head is off on the last turn"
         x = self._scale(state)
         near = self._nearest(x, round(state[0] * 10))
         if math.sqrt(near[0][0]) > self.reach:
             return 0, f"new situation: nearest case at distance {math.sqrt(near[0][0]):.2f}"
+        if self.grouped:
+            return self._grouped(near, allowed)
         votes = {}
         for _, i in near:
             votes[self.cases[i][0]] = votes.get(self.cases[i][0], 0) + 1
@@ -67,6 +72,24 @@ class Memory:
         if move not in allowed or votes[move] < self.agree * self.k:
             return 0, "no clear vote: " + why
         return move, why
+
+
+    def _grouped(self, near, allowed):
+        """Vote on a move group; inside it, take the move with the best mean measured gain among the neighbours."""
+        votes = {}
+        for _, i in near:
+            g = GROUP[self.cases[i][0]]
+            votes[g] = votes.get(g, 0) + 1
+        group = max(votes, key=votes.get)
+        members = [m for m in allowed if m and GROUP[m] == group]
+        if group == 0:
+            return 0, f"{votes[0]} of {self.k} nearest cases keep the planner's move"
+        if votes[group] < self.agree * self.k or not members:
+            return 0, f"no clear vote among the {self.k} nearest cases: {votes}"
+        gain = {m: sum(self.cases[i][2].get(str(m), 0.0) for _, i in near) / len(near) for m in members}
+        move = max(members, key=gain.get)
+        where = next(self.cases[i][1] for _, i in near if GROUP[self.cases[i][0]] == group)
+        return move, f"{votes[group]} of {self.k} nearest cases chose this kind of move, e.g. {where}; {NAMES[move]} has their best mean gain ({gain[move]:+.2f})"
 
 
 class Net:
@@ -107,5 +130,5 @@ def load(settings=HERE / "learn" / "head.json"):
         return None
     s = json.loads(settings.read_text())
     if s["kind"] == "memory":
-        return Memory(HERE / "learn" / "cases.db", s["k"], s["agree"], s["reach"])
+        return Memory(HERE / "learn" / "cases.db", s["k"], s["agree"], s["reach"], s.get("last", True), s.get("grouped", False))
     return Net(s["kind"], s["threshold"], s["nets"])

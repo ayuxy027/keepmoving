@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / ".cache"
-BUDGET = 1.80
+BUDGET = 2.00
 DEADLINE = 60
 REPLY = 2000
 RETRY = (408, 429, 500, 502, 503, 504)

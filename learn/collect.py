@@ -3,6 +3,7 @@
     python3 learn/collect.py            # full build into learn/cases.db
     python3 learn/collect.py 2 lowbids  # quick build: 2 turns per job, only buyers starting with lowbids
     uv run --python 3.11 --with modal python learn/collect.py --modal    # same build, jobs run in parallel on Modal (MODAL_PROFILE picks the account)
+    ... collect.py 30 rising,accepts --modal --seeds 104,105,106 --add   # more train turns, added to learn/cases.db
 
 Every row is one judged turn with its replay address, features, every move's scores and the label.
 """
@@ -78,8 +79,12 @@ def remote(jobs):
 
 
 def main():
-    use_modal = "--modal" in sys.argv
-    sys.argv = [a for a in sys.argv if a != "--modal"]
+    use_modal, add = "--modal" in sys.argv, "--add" in sys.argv
+    if "--seeds" in sys.argv:
+        at = sys.argv.index("--seeds")
+        SPLITS["train"] = tuple(int(x) for x in sys.argv[at + 1].split(","))
+        del sys.argv[at:at + 2]
+    sys.argv = [a for a in sys.argv if a not in ("--modal", "--add")]
     quick = int(sys.argv[1]) if len(sys.argv) > 1 else None
     version = subprocess.run(["git", "-C", str(ROOT), "describe", "--always", "--dirty"], capture_output=True, text=True).stdout.strip()
     only = tuple(sys.argv[2].split(",")) if len(sys.argv) > 2 else ("",)
@@ -111,7 +116,15 @@ def main():
             done += 1
             print(f"{done}/{len(jobs)} {name}: {len(rows)} judged of {found} distinct turns", flush=True)
     db.close()
-    target.replace(DB)
+    if add and DB.exists():
+        db = sqlite3.connect(DB)
+        db.execute("attach ? as extra", (str(target),))
+        db.execute("insert into cases select * from extra.cases")
+        db.commit()
+        db.close()
+        target.unlink()
+    else:
+        target.replace(DB)
 
 
 if __name__ == "__main__":

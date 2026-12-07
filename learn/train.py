@@ -35,23 +35,38 @@ def score(picks, allowed, gains):
     return float(np.mean(got)), float(np.mean([x < -0.01 for x in got])), float(np.mean([p != 0 for p in picks]))
 
 
-class Memory:
-    """k-nearest-neighbour policy over judged turns with a clear label (keep or a should move)."""
+GROUP = (0, 1, 1, 2, 2, 2, 3, 4, 5, 6, 7)
 
-    def __init__(self, X, y, k, agree, reach):
+
+class Memory:
+    """k-nearest-neighbour policy over judged turns with a clear label (keep or a should move).
+    grouped: neighbours vote on a move group (keep, small cut, big cut, match, accept, walk, hold, floor);
+    the move inside the winning group is the one with the best mean measured gain among those neighbours."""
+
+    def __init__(self, X, y, k, agree, reach, gains=None, grouped=False):
         keep = y >= 0
         self.mean, self.std = X.mean(0), X.std(0) + 1e-9
         self.X, self.y = (X[keep] - self.mean) / self.std, y[keep]
-        self.k, self.agree, self.reach = k, agree, reach
+        self.gains = [g for g, k_ in zip(gains, keep) if k_] if gains else None
+        self.k, self.agree, self.reach, self.grouped = k, agree, reach, grouped
 
     def pick(self, x, allowed):
         d = np.sqrt((((self.X - (x - self.mean) / self.std)) ** 2).sum(1))
         near = np.argsort(d)[:self.k]
         if d[near[0]] > self.reach:
             return 0
-        votes = np.bincount(self.y[near], minlength=MOVES)
-        move = int(votes.argmax())
-        return move if move in allowed and votes[move] >= self.agree * self.k else 0
+        if not self.grouped:
+            votes = np.bincount(self.y[near], minlength=MOVES)
+            move = int(votes.argmax())
+            return move if move in allowed and votes[move] >= self.agree * self.k else 0
+        groups = np.bincount([GROUP[m] for m in self.y[near]], minlength=8)
+        group = int(groups.argmax())
+        if group == 0 or groups[group] < self.agree * self.k:
+            return 0
+        members = [m for m in allowed if m and GROUP[m] == group]
+        if not members:
+            return 0
+        return max(members, key=lambda m: np.mean([self.gains[i].get(m, 0.0) for i in near]))
 
 
 class Net:
@@ -124,10 +139,10 @@ def net_picks(nets, X, allowed, sure):
 
 def export(results):
     """Write the best head of each kind to learn/head-<kind>.json, for learn/head.json and online tests."""
-    for kind in ("memory", "net", "gain-net"):
+    for kind in ("memory", "grouped-memory", "net", "gain-net"):
         _, name, head = next(r for r in results if r[1].startswith(kind))
-        if kind == "memory":
-            out = {"kind": "memory", "k": head.k, "agree": head.agree, "reach": head.reach}
+        if kind.endswith("memory"):
+            out = {"kind": "memory", "k": head.k, "agree": head.agree, "reach": head.reach, "grouped": head.grouped}
         else:
             nets, threshold = head
             out = {"kind": nets[0].kind, "threshold": threshold, "nets": [
@@ -147,9 +162,11 @@ def main():
     for k in (5, 9, 15, 25):
         for agree in (0.6, 0.8):
             for reach in (1.0, 2.0, 4.0):
-                head = Memory(tr[0], tr[3], k, agree, reach)
-                picks = [head.pick(x, a) for x, a in zip(va[0], va[1])]
-                results.append((score(picks, va[1], va[2]), f"memory k={k} agree={agree} reach={reach}", head))
+                for grouped in (False, True):
+                    head = Memory(tr[0], tr[3], k, agree, reach, tr[2], grouped)
+                    picks = [head.pick(x, a) for x, a in zip(va[0], va[1])]
+                    tag = "grouped-memory" if grouped else "memory"
+                    results.append((score(picks, va[1], va[2]), f"{tag} k={k} agree={agree} reach={reach}", head))
     nets = [Net(tr[0], tr[3], seed=s) for s in range(3)]
     for sure in (0.5, 0.7, 0.85, 0.95):
         picks = net_picks(nets, va[0], va[1], sure)
@@ -165,9 +182,9 @@ def main():
         print(f"  {name:34} {gain:+.4f}  lost {lost:.1%}  changed {changed:.1%}")
 
     export(results)
-    for kind in ("memory", "net", "gain-net"):
+    for kind in ("memory", "grouped-memory", "net", "gain-net"):
         (gain, _, _), name, head = next(r for r in results if r[1].startswith(kind))
-        if kind == "memory":
+        if kind.endswith("memory"):
             picks = [head.pick(x, a) for x, a in zip(te[0], te[1])]
         else:
             picks = net_picks(head[0], te[0], te[1], head[1])

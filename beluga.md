@@ -38,7 +38,7 @@ buyer message
  2. Belief     belief.py: Bayesian posterior over the buyer's limit, deadline and concession shape
      │
      ▼
- 3. Rules      seller.py, belief.py: basket narrowing, falling-bid match, scripted-curve recognition
+ 3. Rules      seller.py, belief.py, persona.py: basket narrowing, falling-bid match, persona and curve recognition
      │
      ▼
  4. Planner    plan.py: the price with the best expected score
@@ -57,11 +57,11 @@ seller message  +  decision ledger entry
 
  Case library (SQLite, read-only): judged situations that the head and the advisor retrieve from.
  Signals (optional, off by default): a decision model reads the buyer's text (final offer, injection, ...).
- Advisor (optional, off by default): an LLM, SLM or decision API sees the turn table and the nearest
+ Advisor (optional, off by default): functionBeluga, or any LLM, SLM or decision API, sees the turn table and the nearest
    proven cases, and proposes one of the allowed moves. The head and the shield have the last word.
 ```
 
-The **core** (parse, belief, planner, shield, words) is fully deterministic. The core never reads the buyer's text, so prompt injection has nothing to act on.
+The **core** (parse, belief, planner, shield, words) is fully deterministic. The core never follows the buyer's text: the only text Beluga reads is matched against fixed public templates to recognise a persona, so prompt injection has nothing to act on.
 
 ---
 
@@ -100,7 +100,10 @@ Each rule is kept only if an ablation shows it helps without hurting other buyer
 | Narrowing | `seller._narrow` | If the buyer drops lines or lowers quantities, re-plan on the narrowed basket, never above the first request |
 | Falling-bid match | `seller._match` | If bids fall, offer at the buyer's best earlier bid; if a bid carries junk lines, offer at its clean total when that is worth it |
 | Basket trim | `seller._decide` | From turn 5, consider selling a subset of the basket, with a risk weight |
+| Persona recognition | `persona.py`, `seller._recognise` | Recognise the public kit buyers from their message templates, check every bid against their curve, and play them exactly |
 | Scripted-curve recognition | `belief.scripted`, `seller._scripted` | If enough bids fit exactly one known scripted curve within rounding, and the limit is pinned to a narrow range, hold the price until the buyer's last round, then offer the highest share it is certain to accept |
+
+**Persona recognition** (`persona.py`, `seller._recognise`, `seller._known`, `seller._guard`). The kit's three public buyers write every message from fixed templates (kit/buyers.py), so their opening message names the persona before any price moves. A persona is only a hypothesis, checked on every message: each later message must match that persona's counter templates, and every bid must fit that persona's own curve within rounding; the first mismatch drops it and the planner takes over. While a persona holds, Beluga plays it exactly: it keeps its price (so the buyer's rising acceptance level never meets it early) and, on the buyer's last round, offers the highest share the buyer is certain to accept. The cooperative template is shared by other buyers, so until a second message confirms it, Beluga only guards: it keeps the price just above the highest limit a cooperative buyer can have (its opening bid / 0.92) and does not accept its bid.
 
 **Scripted-curve recognition.** Some buyers bid on a fixed curve; the kit's public buyers are three examples (cooperative: deadline 6, exponent 0.7, walks at its deadline; hard bargainer: 10, 2.5; manipulator: 10, 2.0). Each bid is a share of list price rounded to ₹10, so each bid gives an interval for the limit; intersecting the intervals over all bids pins it down. Strict gates (`LOCK_BIDS` bids, at most `LOCK_WIDTH` of uncertainty, exactly one curve) keep it from firing on buyers that only resemble a curve. When it does not fire, the planner decides as usual.
 
@@ -161,6 +164,8 @@ The belief summary gives the head what the planner believes and how sure it is, 
 Compared on the same data; the simplest model that wins on held-out buyers is used.
 
 1. **Case memory** (**k-nearest-neighbour policy**). Find the k most similar judged cases in the case library by distance on the standardised features. If they agree on a move and are close enough, use it; otherwise defer to the planner. Each decision carries its evidence: "hold, because 7 of 8 nearest proven cases held, e.g. `basket.LineHustler` seed 21 `neg-078`, +0.21". Matching is on numbers, not on text, so a buyer cannot steer it with words.
+   **Grouped voting.** Moves that do the same thing are grouped: keep, hold, small cut (5 or 10), big cut (20, 35 or 50), floor, match, accept, walk. The neighbours vote on a group, and inside the winning group Beluga takes the move with the best mean measured gain among those same neighbours. Near-equal moves (cut 5 or cut 10) no longer split the vote.
+   **Exact fast search.** Cases are visited from the closest turns outward, and a case is abandoned as soon as its partial distance exceeds the current k-th best, so the result is exactly the full nearest-neighbour search at a fraction of the cost.
 2. **Linear model and shallow decision tree.** Baselines; the tree also gives readable rules.
 3. **Small MLPs**, in two forms, each an ensemble of three seeds. A **label network** is a softmax classifier on the should and keep labels (class-balanced). A **gain network** predicts every allowed move's measured gain over the planner from all judged turns (**advantage regression**, masked squared error) and picks the best move only if it clears a margin. Both use 30 inputs and two hidden layers of 64, are trained in NumPy, and ship as JSON weights run in plain Python.
 
@@ -182,8 +187,8 @@ The head changes the planner's move only if all hold:
 
 **Fine-tuning.** The signals model is a small decision encoder (Laya, ModernBERT-large based) fine-tuned on the train split with its own trainer (`laya-train`): one row per message, the five questions in each row, a boolean per question. Training runs on a Modal GPU, with several seeds (some runs plateau), and per-signal thresholds are chosen on a held-out part of the train split, never on the test split. If yes/no questions are biased by the option wording, they are asked as two-option choices with neutral keys. The fine-tuned checkpoint is served locally through llama.cpp when it converts to GGUF, otherwise through the model's Python package on CPU.
 
-### 4.6 Advisor: retrieval-augmented model (optional)
-Any language model can advise the head, through the same plug-and-play idea as signals: one client, the model chosen by configuration (a local SLM through llama.cpp or Ollama, a System One decision API, or any OpenRouter model such as DeepSeek, GLM or Qwen).
+### 4.6 Advisor: functionBeluga (optional)
+**functionBeluga** is Beluga's tool-calling advisor: a small open tool-calling model (Hammer 2.0, 0.5B, CC-BY-4.0, built on Qwen2.5) fine-tuned with LoRA on the case library, so that each turn it calls exactly one of the allowed moves. Any other language model can take the same role, through the same plug-and-play idea as signals: one client, the model chosen by configuration (a local SLM through llama.cpp or Ollama, a System One decision API, or any OpenRouter model such as DeepSeek, GLM or Qwen).
 
 **Context delivery.** The model never sees a raw chat log. Each turn it gets:
 1. **The turn table:** every turn so far as one row (round, buyer bid as a share of list, our offer, refusals, basket changes), built from the seller's own state.
@@ -317,11 +322,14 @@ For every move: negotiation, turn, the layer that decided (planner, rule, script
 | `belief.py` | Posterior over buyer hypotheses; scripted-curve fit |
 | `plan.py` | Expected-score planner |
 | `shop.py` | Parsing, pricing levels, shield |
+| `persona.py` | Message templates and curves of the public kit buyers |
+| `head.py` | Runtime heads: case memory (plain or grouped) and exported networks |
 | `signals.py` | Optional decision-model client |
 | `learn/judge.py` | Counterfactual judge and label rule |
 | `learn/collect.py` | Builds the case library, locally or on Modal |
 | `learn/train.py` | Trains and compares heads, scored by measured gain |
 | `learn/laya.py` | Fine-tunes and evaluates the signals model on a Modal GPU |
+| `learn/caller.py` | Fine-tunes and evaluates functionBeluga on a Modal GPU |
 | `learn/cases.db` | Case library |
 | `forge/` | Scripted buyer families; `check.py` sanity check, `score.py` per-buyer scores |
 | `problem/` | Measured problems and classes |

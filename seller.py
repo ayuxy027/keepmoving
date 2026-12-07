@@ -1,4 +1,5 @@
 import head
+import persona
 from belief import Belief
 from plan import quote
 from shop import Shop, rows
@@ -7,6 +8,7 @@ TRIM_FROM = 5
 TRIM_RISK = 0.85
 FALLING = 0.005
 SCRIPTED = True
+PERSONAS = True
 ACTIONS = head.NAMES
 HEAD = None
 SHIFTS = {1: 0.05, 2: 0.10, 3: 0.20, 4: 0.35, 5: 0.50}
@@ -19,7 +21,7 @@ class Seller:
 
     def start(self, negotiation_id):
         self.basket, self.belief, self.bid, self.offer = {}, None, None, None
-        self.cap, self.turn, self.note, self.ledger = 1.0, 0, "", []
+        self.cap, self.turn, self.note, self.ledger, self.persona, self.sure = 1.0, 0, "", [], None, False
         self.asked, self.heard, self.shown, self.offer_share = {}, [], {}, 1.0
 
     def respond(self, message):
@@ -28,6 +30,7 @@ class Seller:
         self.turn = given if isinstance(given, int) and not isinstance(given, bool) else self.turn + 1
         items = message.get("items")
         self._listen(message.get("type"), items)
+        self._recognise(message.get("type"), message.get("text"))
         if not self.basket:
             if rows(items) or self.turn >= self.rounds:
                 return {"type": "walk_away", "text": f"Sorry, I can't supply that request. {self.note}".strip()}
@@ -121,7 +124,50 @@ class Seller:
             level = min(level, self.cap)
         return self._offer(self.basket, level)
 
+    def _recognise(self, kind, text):
+        if not PERSONAS or kind not in ("request", "counter"):
+            return
+        if kind == "request" and self.turn <= 1:
+            self.persona = persona.opening(text)
+        elif self.persona and not persona.counters(self.persona, text):
+            self.persona = None
+        elif self.persona:
+            self.sure = True
+        if self.persona and self.belief and len(self.belief.bids) > 1 and not self._fits():
+            self.persona = None
+
+    def _fits(self):
+        return self.belief.scripted([persona.CURVE[self.persona]], need=1, width=1.0, unique=False)
+
+    def _known(self):
+        """Exact play against a recognised kit buyer: hold the price until its last round, then offer
+        the highest share it is certain to accept."""
+        deadline, _ = persona.CURVE[self.persona]
+        last = min(deadline, self.rounds)
+        if self.turn < last and not self.sure and self.persona in persona.OPENS_AT:
+            return None
+        if self.turn < last:
+            return self._offer(self.basket, self.cap)
+        if self.turn == last and len(self.belief.bids) > 1:
+            target = self.belief.least_yes(self._fits(), self.turn) * self.shop.listed(self.basket)
+            level = self.shop.fit(self.basket, target)
+            if level is not None:
+                return self._offer(self.basket, min(level, self.cap))
+        return None
+
+    def _guard(self, basket):
+        """While a possible cooperative kit buyer is not yet confirmed, keep the price just above the
+        highest limit it could have (its opening bid / 0.92) and do not accept its bid."""
+        if self.sure or self.persona not in persona.OPENS_AT or not self.belief.bids:
+            return None
+        limit = self.belief.bids[0][1] / persona.OPENS_AT[self.persona] + 0.01
+        level = self.shop.fit(basket, limit * self.shop.listed(basket))
+        return None if level is None else level + 0.02
+
     def _decide(self):
+        if self.persona and (move := self._known()):
+            self._note("persona", f"messages and bids match the public {self.persona} buyer")
+            return move
         if SCRIPTED and (move := self._scripted()):
             self._note("scripted", "bids fit one known curve; holding until its last round")
             return move
@@ -144,6 +190,9 @@ class Seller:
         allowed = [0] + [k for k, d in SHIFTS.items() if level - d >= 0] + ([6] if matched is not None and matched <= self.cap else [])
         allowed += ([7] if bid_ok else []) + [8] + ([9] if self.cap > level else []) + ([10] if level > 0 else [])
         choice = self.steer(self._state(basket, level, score, potential, matched, guesses), allowed) or None
+        guard = self._guard(basket)
+        if guard is not None:
+            level, bid_ok = max(level, min(guard, self.cap)), False
         if choice == 7 or (choice is None and bid_ok and shop.profit(self.bid) / potential >= score):
             return {"type": "accept", "text": "Agreed. Thank you."}
         if choice == 8 or (choice is None and score <= 0 and self.turn >= self.rounds):

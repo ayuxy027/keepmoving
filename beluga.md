@@ -55,8 +55,10 @@ buyer message
      ▼
 seller message  +  decision ledger entry
 
- Signals (optional, off by default): signals.py asks a decision model about the buyer's text.
- Case library (SQLite, read-only): judged situations that the head retrieves from.
+ Case library (SQLite, read-only): judged situations that the head and the advisor retrieve from.
+ Signals (optional, off by default): a decision model reads the buyer's text (final offer, injection, ...).
+ Advisor (optional, off by default): an LLM, SLM or decision API sees the turn table and the nearest
+   proven cases, and proposes one of the allowed moves. The head and the shield have the last word.
 ```
 
 The **core** (parse, belief, planner, shield, words) is fully deterministic. The core never reads the buyer's text, so prompt injection has nothing to act on.
@@ -159,6 +161,18 @@ The head changes the planner's move only if all hold:
 - A model is used only if it passes the labelled-message benchmark (known tactics from the kit and forge buyers) for accuracy and latency.
 - Signals are only ever inputs to the head. They never set a price.
 
+### 4.6 Advisor: retrieval-augmented model (optional)
+Any language model can advise the head, through the same plug-and-play idea as signals: one client, the model chosen by configuration (a local SLM through llama.cpp or Ollama, a System One decision API, or any OpenRouter model such as DeepSeek, GLM or Qwen).
+
+**Context delivery.** The model never sees a raw chat log. Each turn it gets:
+1. **The turn table:** every turn so far as one row (round, buyer bid as a share of list, our offer, refusals, basket changes), built from the seller's own state.
+2. **The nearest proven cases:** the one or two closest situations from the case library, matched on the 15 numeric features, each with its measured moves ("hold +0.21, cut 20 −0.05, walk −0.64").
+3. **The allowed moves** for this turn, as a closed list.
+
+This is **retrieval-augmented generation** over judged decisions, and a form of **in-context distillation**: the model learns the situation from proven examples at the moment of the decision, instead of from weights. Matching is on numbers, so the buyer's text cannot change which cases are retrieved.
+
+**Authority.** The advisor's answer must be one of the allowed move numbers; anything else is ignored. It is one vote next to case memory and the network, under the same gates (§4.4), and the shield checks the result. It is switched on only if it beats case memory alone on the held-out families and on LLM buyers, after its latency and cost are counted.
+
 ---
 
 ## 5. Training data
@@ -229,7 +243,12 @@ One read-only file, `learn/cases.db`, shipped with the seller and loaded into me
 
 Any row can be replayed with `python3 learn/judge.py <buyer> <seed> <neg>`.
 
-### 5.7 Splits
+### 5.7 Compute
+- **Judging** is CPU-only and embarrassingly parallel (one job per buyer, split and seed). It runs on the local machine or on **Modal** (`learn/collect.py --modal`), one container per job; both give identical labels, because every rollout is seeded.
+- **Training** the head is small (thousands of rows, 15 features): NumPy on a CPU, in seconds. No GPU.
+- **Fine-tuning a signals model** (for example Laya on the labelled message set) is the only GPU step, run on a Modal GPU.
+
+### 5.8 Splits
 - **Train:** kit, crowd, bluff, basket, human, adaptive, value, market, and problem classes A to E.
 - **Validation:** the same families on new seeds, for tuning the margin, k and the distance threshold.
 - **Test (held out by family):** timing, chaos, exploit, search. Never used for training or tuning. This measures **out-of-distribution generalisation**.
@@ -277,6 +296,8 @@ For every move: negotiation, turn, the layer that decided (planner, rule, script
 | `shop.py` | Parsing, pricing levels, shield |
 | `signals.py` | Optional decision-model client |
 | `learn/judge.py` | Counterfactual judge and label rule |
+| `learn/collect.py` | Builds the case library, locally or on Modal |
+| `learn/train.py` | Trains and compares heads, scored by measured gain |
 | `learn/cases.db` | Case library |
 | `forge/` | Scripted buyer families; `check.py` sanity check, `score.py` per-buyer scores |
 | `problem/` | Measured problems and classes |
@@ -307,5 +328,7 @@ python3 learn/judge.py exploit.LastRoundSqueeze 21 neg-003       # measured best
 | Hard-example mining | Choosing the turns where the decision matters most |
 | Contrastive lookalike | A case that looks like a problem but where the planner is right |
 | k-nearest-neighbour policy | Choosing a move by the votes of the most similar stored cases |
+| Retrieval-augmented generation | Giving a language model the most relevant stored examples with the question |
+| In-context distillation | Teaching a model a decision through examples in its prompt instead of training its weights |
 | Out-of-distribution | A situation unlike anything in the case library |
 | Ablation | Switching one part off to measure what it contributes |

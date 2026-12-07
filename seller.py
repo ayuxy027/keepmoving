@@ -1,3 +1,4 @@
+import head
 from belief import Belief
 from plan import quote
 from shop import Shop, rows
@@ -6,7 +7,8 @@ TRIM_FROM = 5
 TRIM_RISK = 0.85
 FALLING = 0.005
 SCRIPTED = True
-ACTIONS = ("plan", "down5", "down10", "down20", "down35", "down50", "match", "accept", "walk", "hold", "floor")
+ACTIONS = head.NAMES
+HEAD = None
 SHIFTS = {1: 0.05, 2: 0.10, 3: 0.20, 4: 0.35, 5: 0.50}
 
 
@@ -17,7 +19,7 @@ class Seller:
 
     def start(self, negotiation_id):
         self.basket, self.belief, self.bid, self.offer = {}, None, None, None
-        self.cap, self.turn, self.note = 1.0, 0, ""
+        self.cap, self.turn, self.note, self.ledger = 1.0, 0, "", []
         self.asked, self.heard, self.shown, self.offer_share = {}, [], {}, 1.0
 
     def respond(self, message):
@@ -30,7 +32,10 @@ class Seller:
             if rows(items) or self.turn >= self.rounds:
                 return {"type": "walk_away", "text": f"Sorry, I can't supply that request. {self.note}".strip()}
             return {"type": "message", "text": "Please send the product codes and quantities you would like."}
-        return self._decide()
+        move = self._decide()
+        if not self.ledger or self.ledger[-1]["turn"] != self.turn:
+            self._note("planner", f"expected-score move: {move['type']}")
+        return move
 
     def _listen(self, kind, items):
         if kind not in ("request", "counter"):
@@ -75,15 +80,32 @@ class Seller:
         return None
 
     def steer(self, state, allowed):
-        return None
+        if HEAD is None:
+            return None
+        move, why = HEAD.pick(state, allowed)
+        self._note("head" if move else "planner", why)
+        return move or None
 
-    def _state(self, basket, level, score, potential, best):
-        bids = [b for _, b, _ in self.belief.bids]
-        share = self.shop.share(basket)
-        return [self.turn / self.rounds, share, self.belief.best, bids[-1] if bids else 0.0,
-                bids[-1] - bids[-2] if len(bids) > 1 else 0.0, self.belief.repeats / 5, len(self.belief.refused) / 10,
-                self.offer_share, self.cap, level, score, best if best is not None else -1.0,
-                len(basket), self.belief.snubs, float(basket != self.basket)]
+    def _note(self, layer, why):
+        self.ledger.append({"turn": self.turn, "layer": layer, "why": why})
+
+    def _state(self, basket, level, score, potential, best, guesses):
+        """The 30 numbers the head sees (beluga.md 4.2): observed history plus the belief's own summary."""
+        bids = [b for _, b, _ in self.belief.bids] or [0.0]
+        b1, b2, b3 = ([bids[0]] * 3 + bids)[-3:]
+        share, turn = self.shop.share(basket), self.turn
+        limits = [(g.weight, g.limit) for g in guesses]
+        mean = sum(w * x for w, x in limits)
+        return [turn / self.rounds, share, self.belief.best, bids[-1], b3 - b2, self.belief.repeats / 5,
+                len(self.belief.refused) / 10, self.offer_share, self.cap, level, score,
+                best if best is not None else -1.0, len(basket), self.belief.snubs, float(basket != self.basket),
+                mean, sum(w * (x - mean) ** 2 for w, x in limits) ** 0.5, sum(w for w, x in limits if x < share),
+                sum(g.weight * self.belief.leaves(g, turn) for g in guesses),
+                sum(g.weight * self.belief.says_yes(g, turn) for g in guesses),
+                sum(g.weight for g in guesses if g.deadline is None), (b3 - b1) / 2, (b3 - b2) - (b2 - b1),
+                self.offer_share - self.belief.best, len(self.belief.bids) / max(1, turn),
+                (bids[-1] - bids[0]) / max(0.01, 1 - self.offer_share), level - self.cap,
+                float(len(self.belief.scripted())), bids[0], bids[-1] - share]
 
     def _scripted(self):
         fits = self.belief.scripted()
@@ -101,6 +123,7 @@ class Seller:
 
     def _decide(self):
         if SCRIPTED and (move := self._scripted()):
+            self._note("scripted", "bids fit one known curve; holding until its last round")
             return move
         shop, potential = self.shop, self.shop.potential(self.basket)
         guesses, best = self.belief.guesses(), None
@@ -120,7 +143,7 @@ class Seller:
         bid_ok = shop.legal(self.bid)
         allowed = [0] + [k for k, d in SHIFTS.items() if level - d >= 0] + ([6] if matched is not None and matched <= self.cap else [])
         allowed += ([7] if bid_ok else []) + [8] + ([9] if self.cap > level else []) + ([10] if level > 0 else [])
-        choice = self.steer(self._state(basket, level, score, potential, matched), allowed) or None
+        choice = self.steer(self._state(basket, level, score, potential, matched, guesses), allowed) or None
         if choice == 7 or (choice is None and bid_ok and shop.profit(self.bid) / potential >= score):
             return {"type": "accept", "text": "Agreed. Thank you."}
         if choice == 8 or (choice is None and score <= 0 and self.turn >= self.rounds):
@@ -135,6 +158,7 @@ class Seller:
             level = 0.0
         elif choice is None and matched is not None and matched < level and matched <= self.cap:
             level = matched
+            self._note("rule", "falling or junk bids: matched the buyer's best clean bid")
         return self._offer(basket, level) or {"type": "walk_away", "text": "Sorry, I can't make a valid offer."}
 
     def _offer(self, basket, level):

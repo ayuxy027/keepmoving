@@ -57,6 +57,27 @@ class Shop:
         return [{"sku": s, "qty": q, "unit_price": self.floors[s] + int(level * (self.store[s]["price"] - self.floors[s]) + 1e-9)}
                 for s, q in basket.items()]
 
+    def offered(self, items, basket):
+        prices = {}
+        for i in rows(items):
+            if i["sku"] in basket and money(i.get("unit_price")):
+                prices.setdefault(i["sku"], i["unit_price"])
+        if set(prices) != set(basket):
+            return None
+        return sum(q * prices[s] for s, q in basket.items())
+
+    def fit(self, basket, total):
+        low, high = 0.0, 1.0
+        if sum(i["qty"] * i["unit_price"] for i in self.quote(basket, 0.0)) > total:
+            return None
+        for _ in range(40):
+            mid = (low + high) / 2
+            if sum(i["qty"] * i["unit_price"] for i in self.quote(basket, mid)) <= total:
+                low = mid
+            else:
+                high = mid
+        return low
+
     def profit(self, items):
         return sum(i["qty"] * (i["unit_price"] - self.store[i["sku"]]["cost"]) for i in items)
 

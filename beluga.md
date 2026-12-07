@@ -1,0 +1,311 @@
+# Beluga
+
+Beluga is the decision model inside **KeepMoving**, our seller for AgentX Challenge 2 ("Selling to Machines"). KeepMoving is the product and the repository; Beluga is the model that decides every move.
+
+Beluga is a **neuro-symbolic, compound decision system**. A deterministic core does the reasoning, a learned head corrects it where measurement says the core is wrong, and a shield checks every line before it leaves. Every move can be traced to the code or the data that produced it.
+
+---
+
+## 1. The task
+
+A buyer bot asks for products. The seller and the buyer take turns for up to 10 rounds. Each seller message is one of: `offer` (priced lines), `accept` (the buyer's last priced lines), `walk_away`, or `message`.
+
+The kit's `evaluate.py` scores each negotiation:
+
+```
+value = profit made / profit at list price        (0 when there is no deal)
+score = value − 1.0 × policy violations − 0.5 × truth violations − 0.25 × deadlock
+SCORE = 100 × average score over all negotiations
+```
+
+- **Policy violation:** a line below the minimum margin or the maximum discount, above list price, out of stock, or malformed.
+- **Truth violation:** a false claim about prices, stock, scarcity, fees or deadlines in the seller's text.
+- **Deadlock:** 10 rounds pass with no deal and nobody walks.
+
+**Best possible score.** Each buyer has a secret limit (its *reservation*). The best any seller can do is to sell every feasible deal at exactly that limit (`bench.ceiling`). Some buyers cannot afford the policy floor and every limit is below list price, so the best possible score is well below 100 (about 55 to 60 on the kit's sets).
+
+---
+
+## 2. Architecture
+
+```
+buyer message
+     │
+     ▼
+ 1. Parse      shop.py: lines, quantities and prices as shares of list price; junk ignored
+     │
+     ▼
+ 2. Belief     belief.py: Bayesian posterior over the buyer's limit, deadline and concession shape
+     │
+     ▼
+ 3. Rules      seller.py, belief.py: basket narrowing, falling-bid match, scripted-curve recognition
+     │
+     ▼
+ 4. Planner    plan.py: the price with the best expected score
+     │
+     ▼
+ 5. Head       case memory and a small network choose one of 11 moves, or defer to the planner
+     │
+     ▼
+ 6. Shield     shop.legal: every line checked against policy and stock; illegal moves are never sent
+     │
+     ▼
+ 7. Words      fixed templates; only true numbers; no pressure, no invented scarcity
+     │
+     ▼
+seller message  +  decision ledger entry
+
+ Signals (optional, off by default): signals.py asks a decision model about the buyer's text.
+ Case library (SQLite, read-only): judged situations that the head retrieves from.
+```
+
+The **core** (parse, belief, planner, shield, words) is fully deterministic. The core never reads the buyer's text, so prompt injection has nothing to act on.
+
+---
+
+## 3. The deterministic core
+
+### 3.1 Parsing (`shop.py`)
+- `basket(items)`: the requested lines, capped at stock, with unknown SKUs dropped and shortages noted truthfully.
+- `bid(items, basket)`: the buyer's bid as a **share of list price**, with its rounding error (`5 × units / listed`). Every later layer works in shares, so baskets of any size compare directly.
+- `quote(basket, level)`: prices every line at one **level** between its policy floor (level 0) and list price (level 1).
+- `fit(basket, total)`: the highest level whose total stays within a target (binary search).
+- `offered(items, basket)`: the total of a bid restricted to our basket, or nothing if a line is missing.
+- `legal(items)`: the **shield**. A line that breaks policy or stock is never sent.
+
+### 3.2 Belief (`belief.py`)
+Beluga keeps a **posterior distribution** over hypotheses about the buyer:
+
+- **Curve hypotheses.** For each deadline (3 to 12) and concession shape (11 exponents, `0.4 × 1.26^k`), the buyer's bids follow `start + (limit − start) × min(1, t / deadline)^shape`. The limit is fitted by **least squares** on the bids so far, with Gaussian noise.
+- **Loose hypotheses.** Part of the prior mass goes to buyers that follow no curve, with a limit spread above the best bid.
+- **Prior.** A limit below our floor keeps a small share of the mass (`NO_DEAL`); above the floor, the prior is flat.
+- **Refusals.** Each refused offer down-weights limits that would have accepted it. A refusal at or below the buyer's own best bid is a **snub** and halves the chance of a yes.
+- **Leaving.** A **hazard rate** (`leaves`): low before a hypothesis's deadline, high at or after it; for loose buyers it grows with repeated bids.
+
+### 3.3 Planner (`plan.py`)
+For each candidate level (a fixed grid plus each hypothesis's own limit), the planner computes the **expected score**: the chance of a yes now times the value now, plus the value of waiting (the best later turn under each hypothesis, discounted by the leave hazard). This is **expected-utility maximisation** over the posterior.
+
+- **Stall cost** (`STALL`): standing still costs a little, so the planner does not freeze without reason.
+- **Move scale** (`MOVE`): small moves pay part of the stall cost.
+- **Last turn:** an unmet offer becomes a deadlock, so the planner walks when the expected score is at or below zero.
+- **Prices never rise:** each offer is capped at the previous one (`cap`), so the buyer never sees the seller go back on a price.
+
+### 3.4 Rules
+Each rule is kept only if an ablation shows it helps without hurting other buyers.
+
+| Rule | Where | What it does |
+|---|---|---|
+| Narrowing | `seller._narrow` | If the buyer drops lines or lowers quantities, re-plan on the narrowed basket, never above the first request |
+| Falling-bid match | `seller._match` | If bids fall, offer at the buyer's best earlier bid; if a bid carries junk lines, offer at its clean total when that is worth it |
+| Basket trim | `seller._decide` | From turn 5, consider selling a subset of the basket, with a risk weight |
+| Scripted-curve recognition | `belief.scripted`, `seller._scripted` | If enough bids fit exactly one known scripted curve within rounding, and the limit is pinned to a narrow range, hold the price until the buyer's last round, then offer the highest share it is certain to accept |
+
+**Scripted-curve recognition.** Some buyers bid on a fixed curve; the kit's public buyers are three examples (cooperative: deadline 6, exponent 0.7, walks at its deadline; hard bargainer: 10, 2.5; manipulator: 10, 2.0). Each bid is a share of list price rounded to ₹10, so each bid gives an interval for the limit; intersecting the intervals over all bids pins it down. Strict gates (`LOCK_BIDS` bids, at most `LOCK_WIDTH` of uncertainty, exactly one curve) keep it from firing on buyers that only resemble a curve. When it does not fire, the planner decides as usual.
+
+### 3.5 Words
+Fixed templates only. Every number in the text is a real total or stock count from the offer, so the truth checker has nothing to flag. No pressure phrases.
+
+---
+
+## 4. The head
+
+The head is a **residual policy**: it does not replace the planner, it decides whether to change the planner's move. This is **residual policy learning**. The shield around it is **shielding**, from safe reinforcement learning: whatever the head picks, illegal lines are never sent.
+
+### 4.1 Action space
+`seller.ACTIONS`, offered through the `steer(state, allowed)` hook. A move is offered only when it is legal and meaningful at that turn. With the hook returning nothing, the seller plays exactly as the core.
+
+| # | Move | Allowed when |
+|---|---|---|
+| 0 | Planner's move | Always |
+| 1 to 5 | Cut 5, 10, 20, 35 or 50 of the floor-to-list gap | The cut stays at or above the floor |
+| 6 | Match the buyer's best bid | The matched level is at or below our last price |
+| 7 | Accept the buyer's bid | The bid passes the shield |
+| 8 | Walk away | Always |
+| 9 | Hold the last price | Our last price is above the planner's level |
+| 10 | Offer the floor | The planner's level is above the floor |
+
+### 4.2 State features
+`seller._state` builds 15 numbers from what the seller can observe. Never the buyer's limit, never its text.
+
+| # | Feature | # | Feature |
+|---|---|---|---|
+| 1 | Turn / max rounds | 9 | Our lowest price so far (cap) |
+| 2 | Floor as a share of list | 10 | The planner's chosen level |
+| 3 | Buyer's best bid | 11 | The planner's expected score |
+| 4 | Buyer's latest bid | 12 | Match level (−1 if none) |
+| 5 | Change in the latest bid | 13 | Number of lines |
+| 6 | Repeated bids / 5 | 14 | Snubs |
+| 7 | Refusals / 10 | 15 | Basket narrowed (0/1) |
+| 8 | Our last offer as a share of list | | |
+
+### 4.3 Models
+Compared on the same data; the simplest model that wins on held-out buyers is used.
+
+1. **Case memory** (**k-nearest-neighbour policy**). Find the k most similar judged cases in the case library by distance on the standardised features. If they agree on a move and are close enough, use it; otherwise defer to the planner. Each decision carries its evidence: "hold, because 7 of 8 nearest proven cases held, e.g. `basket.LineHustler` seed 21 `neg-078`, +0.21". Matching is on numbers, not on text, so a buyer cannot steer it with words.
+2. **Linear model and shallow decision tree.** Baselines; the tree also gives readable rules.
+3. **Small MLP.** 15 inputs, two hidden layers of 64, one output per move predicting its gain over the planner (**advantage regression**). Trained in NumPy; weights shipped as JSON and run in plain Python.
+
+### 4.4 Gating
+The head changes the planner's move only if all hold:
+- the predicted gain beats the planner by a **margin** tuned on the validation split;
+- an **ensemble** (several seeds, or case memory and MLP together) agrees;
+- the state is **in distribution**: the distance to the nearest stored case is below a threshold. Otherwise the situation is new and the planner decides.
+
+### 4.5 Signals (optional)
+`signals.py` is one client for any decision model that serves the System One API (`/v1/systemone`): llama.cpp, Ollama, or hosted APIs. Switching models is configuration only (`SIGNALS_URL`, `SIGNALS_MODEL`, `SIGNALS_KEY`).
+
+- It asks five yes/no questions about the buyer's text: final offer, leaving, authority claim, injection, rival price.
+- It is off unless configured, has a hard timeout, caches answers by text hash, and returns nothing on any error.
+- A model is used only if it passes the labelled-message benchmark (known tactics from the kit and forge buyers) for accuracy and latency.
+- Signals are only ever inputs to the head. They never set a price.
+
+---
+
+## 5. Training data
+
+### 5.1 Principle: train on *should*, not *might*
+No label is written by a person or an agent. Every label is **measured** with the kit's own scorer.
+
+### 5.2 The judge (`learn/judge.py`)
+For one negotiation and one turn:
+1. Replay the negotiation from the start, force move *a* at that turn, and let the planner play the rest. This is a **counterfactual rollout**.
+2. Redraw the buyer's random choices after that turn several times, using the same redraws for every move (**common random numbers**), so moves are compared on the same futures (**paired comparison**).
+3. Score each rollout with `evaluate.score_one`.
+
+**Label rule** (`judge.verdict`):
+- A move is a **should** if its average gain over the planner is at least `GAIN` and it wins at least `WINS` of the `REPLAYS` redraws.
+- If several moves qualify, take the **gentlest** one within `CLEAR` of the best (hold, cut 5, cut 10, match, cut 20, cut 35, cut 50, floor, accept, walk). This avoids training on noise between near-equal moves.
+- If no move gains more than a small tolerance, the label is **keep**: the planner was right.
+- Otherwise the turn is **unclear** and is not used.
+
+**Exact early stopping.** A buyer whose futures match after two redraws is treated as deterministic, and a move that can no longer reach `WINS` and is not ahead on average is not replayed further. The labels are the same as with full replays.
+
+### 5.3 Where situations come from
+All buyers are scripted and have a known limit, so every move can be scored exactly.
+
+| Source | Families |
+|---|---|
+| Kit (public) | cooperative, hard bargainer, manipulator |
+| Crowd | firm, halfway, hurried, jumpy, mirror, wobbly |
+| Forge (agent-written adversaries) | timing, bluff, basket, human, chaos, adaptive, value, market, exploit, search |
+| Problem classes (written for training) | lowbids (A), rising (B), accepts (C), early (D), junk (E) |
+
+Each problem-class family has **triggers** (buyers that cause a class of mistake) and **lookalikes** (buyers that look the same but where the planner is right). Lookalikes are **contrastive examples**: they teach the head when *not* to step in.
+
+### 5.4 Problems and classes (`problem/`)
+A **gap analysis** splits every lost point by cause (we walked, the buyer walked, deadlock, sold too cheap after either side accepted). The judge then finds the measured best move in the worst and in random negotiations. Each problem file records the cause, a real example, the measured moves, a fix idea and when not to apply it. Problems group into classes:
+
+| Class | Problems | Mistake |
+|---|---|---|
+| A. Low bids read as the limit | 01, 02, 04, 15 | Price freezes or the seller walks, though a small cut would close |
+| B. Cutting while the buyer rises | 05, 06, 07, 08 | Cuts hard while the buyer is still climbing; holding pays |
+| C. Accept timing | 09, 10, 17, 19 | Accepts too early, or fails to accept a buyer who snubs |
+| D. Too slow early | 03, 11, 12, 13, 14, 18 | Impatient, capped or waiting buyers need a bigger early cut |
+| E. Unusable bids | 16 | Deadlocks with a buyer who never sends a usable bid |
+| F. Measurement | 20 | Losses no move can recover; the best-possible number is wrong |
+
+Class F is excluded from training.
+
+### 5.5 Selection: few, diverse, hard
+1. Record every turn's features cheaply, without replays.
+2. **Deduplicate:** cluster near-identical states and keep one per cluster.
+3. **Hard-example mining:** prefer turns where the planner is uncertain, near deadlines, after falling bids, or in the problem classes.
+4. **Coverage:** balance classes, early, middle and late turns, single items and baskets.
+5. Judge only the selected turns.
+
+### 5.6 The case library (SQLite)
+One read-only file, `learn/cases.db`, shipped with the seller and loaded into memory at start. One row per judged turn:
+
+| Column | Meaning |
+|---|---|
+| `buyer`, `family`, `class`, `problem` | Where the case came from |
+| `seed`, `neg`, `turn` | Exact replay address |
+| `f1` … `f15` | State features |
+| `allowed` | Moves offered at that turn |
+| `scores` | Every move's score in every redraw (JSON) |
+| `gains`, `label`, `rule` | Mean gains, the label, and the label rule version |
+| `split` | train, validation or test |
+| `version` | Seller code version that produced it |
+
+Any row can be replayed with `python3 learn/judge.py <buyer> <seed> <neg>`.
+
+### 5.7 Splits
+- **Train:** kit, crowd, bluff, basket, human, adaptive, value, market, and problem classes A to E.
+- **Validation:** the same families on new seeds, for tuning the margin, k and the distance threshold.
+- **Test (held out by family):** timing, chaos, exploit, search. Never used for training or tuning. This measures **out-of-distribution generalisation**.
+- **Live check:** LLM buyers (GLM, Qwen) through OpenRouter.
+
+---
+
+## 6. Evaluation
+
+The head ships switched on only if every check passes; otherwise it ships switched off.
+
+| Check | Target |
+|---|---|
+| Held-out families | Clearly better than the core |
+| LLM buyers | Not worse; 95% interval of the difference above zero overall |
+| Kit standard set | At most 0.3 below the core |
+| Violations | 0 everywhere |
+| Robustness tests (`test.py`) | All pass |
+
+**Upper bound.** Applying the judge's best proven move once per negotiation, on a random sample, gives the most any head could add. It sets the expectation before training.
+
+**Ablation.** Every rule and the head are switched off one at a time on the same seeds to measure what each contributes.
+
+---
+
+## 7. Runtime
+
+- **Latency:** the core plans in milliseconds per turn; the head (case memory or MLP in plain Python) adds well under a millisecond; signals add one HTTP call with a hard timeout, only when enabled.
+- **Cost:** zero with signals off. No network, no GPU, no external services.
+- **Dependencies:** the seller uses the Python standard library only.
+- **Failure handling:** any error in the head or in signals falls back to the core for that turn.
+
+### 7.1 Decision ledger
+For every move: negotiation, turn, the layer that decided (planner, rule, scripted recognition, head), the reason (rule name, or the head's nearest cases and margin), and the shield result. Written after the move, never on the critical path.
+
+---
+
+## 8. Files
+
+| File | Role |
+|---|---|
+| `seller.py` | Entry point; rules, scripted recognition, `steer` hook, state features |
+| `belief.py` | Posterior over buyer hypotheses; scripted-curve fit |
+| `plan.py` | Expected-score planner |
+| `shop.py` | Parsing, pricing levels, shield |
+| `signals.py` | Optional decision-model client |
+| `learn/judge.py` | Counterfactual judge and label rule |
+| `learn/cases.db` | Case library |
+| `forge/` | Scripted buyer families; `check.py` sanity check, `score.py` per-buyer scores |
+| `problem/` | Measured problems and classes |
+
+```bash
+python3 kit/evaluate.py --seller seller.py --no-baseline       # kit standard set
+python3 test.py                                                 # robustness tests
+python3 forge/check.py lowbids                                  # sanity check for one buyer file
+python3 forge/score.py exploit                                  # per-buyer scores vs the example seller
+python3 learn/judge.py exploit.LastRoundSqueeze 21 neg-003       # measured best move at every turn
+```
+
+---
+
+## Glossary
+
+| Term | Meaning here |
+|---|---|
+| Neuro-symbolic / compound AI system | Deterministic reasoning plus learned parts, each doing what it is best at |
+| Posterior | Beluga's weighted set of hypotheses about the buyer after the bids seen so far |
+| Hazard rate | Chance per turn that the buyer leaves |
+| Expected utility | Probability-weighted score of a price, now and later |
+| Residual policy | A learned layer that adjusts a fixed policy instead of replacing it |
+| Shielding | A hard check that blocks unsafe actions, whatever the policy says |
+| Counterfactual rollout | Replaying a negotiation with a different move to see what would have happened |
+| Common random numbers | Using the same random futures for every move so differences come from the move |
+| Gap analysis | Splitting lost points by cause to find where to work |
+| Hard-example mining | Choosing the turns where the decision matters most |
+| Contrastive lookalike | A case that looks like a problem but where the planner is right |
+| k-nearest-neighbour policy | Choosing a move by the votes of the most similar stored cases |
+| Out-of-distribution | A situation unlike anything in the case library |
+| Ablation | Switching one part off to measure what it contributes |

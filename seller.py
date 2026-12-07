@@ -4,6 +4,10 @@ from shop import Shop, rows
 
 TRIM_FROM = 5
 TRIM_RISK = 0.85
+FALLING = 0.005
+SCRIPTED = True
+ACTIONS = ("plan", "down5", "down10", "down20", "down35", "down50", "match", "accept", "walk", "hold", "floor")
+SHIFTS = {1: 0.05, 2: 0.10, 3: 0.20, 4: 0.35, 5: 0.50}
 
 
 class Seller:
@@ -14,6 +18,7 @@ class Seller:
     def start(self, negotiation_id):
         self.basket, self.belief, self.bid, self.offer = {}, None, None, None
         self.cap, self.turn, self.note = 1.0, 0, ""
+        self.asked, self.heard, self.shown, self.offer_share = {}, [], {}, 1.0
 
     def respond(self, message):
         message = message if isinstance(message, dict) else {}
@@ -36,7 +41,12 @@ class Seller:
             self.basket, self.note = self.shop.basket(items), self.shop.shortages(items)
             if not self.basket:
                 return
+            self.asked = dict(self.basket)
             self.belief = Belief(self.shop.share(self.basket), self.rounds)
+        else:
+            self._narrow(items)
+        if rows(items):
+            self.heard.append(items)
         if self.offer:
             self.belief.refuse(self.turn - 1, self.offer)
             self.offer = None
@@ -44,7 +54,54 @@ class Seller:
         if bid:
             self.belief.hear(self.turn - 1, bid)
 
+    def _narrow(self, items):
+        wanted = {s: min(q, self.asked[s]) for s, q in self.shop.basket(items).items() if s in self.asked}
+        if wanted and wanted not in (self.basket, self.shown) and self.shop.offered(items, wanted) is not None:
+            self.basket = wanted
+            self.belief.floor = self.shop.share(wanted)
+
+    def _match(self, basket, score, potential):
+        totals = [t for t in (self.shop.offered(i, basket) for i in self.heard) if t is not None]
+        if not totals:
+            return None
+        best, latest = max(totals), self.shop.offered(self.heard[-1], basket)
+        if latest is not None and latest < best * (1 - FALLING):
+            return best
+        clean = [i for i in rows(self.heard[-1]) if i["sku"] in basket]
+        if latest is not None and not self.shop.legal(self.bid) and self.shop.legal(clean):
+            level = self.shop.fit(basket, latest)
+            if level is not None and self.shop.profit(self.shop.quote(basket, level)) / potential >= score:
+                return latest
+        return None
+
+    def steer(self, state, allowed):
+        return None
+
+    def _state(self, basket, level, score, potential, best):
+        bids = [b for _, b, _ in self.belief.bids]
+        share = self.shop.share(basket)
+        return [self.turn / self.rounds, share, self.belief.best, bids[-1] if bids else 0.0,
+                bids[-1] - bids[-2] if len(bids) > 1 else 0.0, self.belief.repeats / 5, len(self.belief.refused) / 10,
+                self.offer_share, self.cap, level, score, best if best is not None else -1.0,
+                len(basket), self.belief.snubs, float(basket != self.basket)]
+
+    def _scripted(self):
+        fits = self.belief.scripted()
+        last = {min(d, self.rounds) for d, _, _ in fits}
+        if len(last) != 1 or self.turn > min(last):
+            return None
+        if self.turn < min(last):
+            level = self.cap
+        else:
+            level = self.shop.fit(self.basket, self.belief.least_yes(fits, self.turn) * self.shop.listed(self.basket))
+            if level is None:
+                return None
+            level = min(level, self.cap)
+        return self._offer(self.basket, level)
+
     def _decide(self):
+        if SCRIPTED and (move := self._scripted()):
+            return move
         shop, potential = self.shop, self.shop.potential(self.basket)
         guesses, best = self.belief.guesses(), None
         baskets = shop.subsets(self.basket) if self.turn >= TRIM_FROM else [self.basket]
@@ -58,14 +115,33 @@ class Seller:
                 best = ranked, basket, level
         score, basket, level = best
 
-        if shop.legal(self.bid) and shop.profit(self.bid) / potential >= score:
+        target = self._match(basket, score, potential) if basket == self.basket else None
+        matched = shop.fit(basket, target) if target is not None else None
+        bid_ok = shop.legal(self.bid)
+        allowed = [0] + [k for k, d in SHIFTS.items() if level - d >= 0] + ([6] if matched is not None and matched <= self.cap else [])
+        allowed += ([7] if bid_ok else []) + [8] + ([9] if self.cap > level else []) + ([10] if level > 0 else [])
+        choice = self.steer(self._state(basket, level, score, potential, matched), allowed) or None
+        if choice == 7 or (choice is None and bid_ok and shop.profit(self.bid) / potential >= score):
             return {"type": "accept", "text": "Agreed. Thank you."}
-        if score <= 0 and self.turn >= self.rounds:
+        if choice == 8 or (choice is None and score <= 0 and self.turn >= self.rounds):
             return {"type": "walk_away", "text": "We can't agree on a price, so I'll stop here. Thank you."}
-        items = shop.quote(basket, level)
-        if not shop.legal(items):
-            return {"type": "walk_away", "text": "Sorry, I can't make a valid offer."}
-        self.cap = min(self.cap, level)
+        if choice in SHIFTS:
+            level = max(0.0, level - SHIFTS[choice])
+        elif choice == 6:
+            level = matched
+        elif choice == 9:
+            level = self.cap
+        elif choice == 10:
+            level = 0.0
+        elif choice is None and matched is not None and matched < level and matched <= self.cap:
+            level = matched
+        return self._offer(basket, level) or {"type": "walk_away", "text": "Sorry, I can't make a valid offer."}
+
+    def _offer(self, basket, level):
+        items = self.shop.quote(basket, level)
+        if not self.shop.legal(items):
+            return None
+        self.cap, self.shown = min(self.cap, level), dict(basket)
         total = sum(i["qty"] * i["unit_price"] for i in items)
-        self.offer = total / shop.listed(basket)
+        self.offer = self.offer_share = total / self.shop.listed(basket)
         return {"type": "offer", "items": items, "text": f"I can offer these items for ₹{total:,} in total. {self.note}".strip()}

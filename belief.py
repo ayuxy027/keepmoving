@@ -13,6 +13,8 @@ DRIFTS = 0.12
 NO_DEAL = 0.15
 
 Guess = namedtuple("Guess", "weight limit deadline shape")
+KIT = ((6, 0.7), (10, 2.5), (10, 2.0))
+LOCK_BIDS, LOCK_WIDTH = 4, 0.1
 
 
 class Belief:
@@ -54,6 +56,30 @@ class Belief:
         if g.deadline:
             return 0.6 if turn >= g.deadline else QUITS
         return min(0.6, DRIFTS + 0.12 * self.repeats)
+
+    def scripted(self):
+        """Kit curves (deadline, exponent, lowest limit) that every bid fits within its rounding."""
+        if len(self.bids) < LOCK_BIDS or self.bids[0][0] != 0:
+            return []
+        _, start, slack = self.bids[0]
+        out = []
+        for deadline, exponent in KIT:
+            low, high = start, 1.0
+            for turn, share, error in self.bids[1:]:
+                x = min(1.0, turn / deadline) ** exponent
+                if x <= 0:
+                    return []
+                room = error + slack * (1 - x)
+                low, high = max(low, start + (share - start - room) / x), min(high, start + (share - start + room) / x)
+            if low <= high and high - low <= LOCK_WIDTH:
+                out.append((deadline, exponent, low))
+        return out if len(out) == 1 else []
+
+    def least_yes(self, fits, turn):
+        """The highest share every fitting kit buyer is sure to accept at this turn."""
+        _, start, slack = self.bids[0]
+        return min(start + (low - start) * x - slack * (1 - x)
+                   for deadline, exponent, low in fits for x in [min(1.0, turn / deadline) ** exponent])
 
     def guesses(self):
         each = (1 - LOOSE) / (len(DEADLINES) * len(SHAPES))

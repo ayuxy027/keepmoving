@@ -1,8 +1,10 @@
-"""Case memory: the head that picks a move from the nearest proven cases in learn/cases.db.
+"""Beluga heads: case memory over learn/cases.db, or an exported network ensemble.
 
-Off unless learn/head.json exists (written by learn/train.py with the chosen settings). Pure standard
-library: the seller needs no NumPy at runtime.
+The seller uses a head only when seller.HEAD is set, for example to head.load(). learn/head.json (written
+by learn/train.py) says which head and settings: case memory, or an exported network ensemble. Pure
+standard library: the seller needs no NumPy at runtime.
 """
+import heapq
 import json
 import math
 import sqlite3
@@ -22,16 +24,38 @@ class Memory:
         self.mean = [sum(c) / n for c in zip(*X)]
         self.std = [math.sqrt(sum((v - m) ** 2 for v in c) / n) + 1e-9 for c, m in zip(zip(*X), self.mean)]
         self.X = [self._scale(x) for x in X]
+        self.rounds = {}
+        for i, x in enumerate(X):
+            self.rounds.setdefault(round(x[0] * 10), []).append(i)
         self.cases = [(r[1], f"{r[2]} seed {r[3]} {r[4]} turn {r[5]}", json.loads(r[6])) for r in rows]
         self.k, self.agree, self.reach = k, agree, reach
 
     def _scale(self, x):
         return [(v - m) / s for v, m, s in zip(x, self.mean, self.std)]
 
+    def _nearest(self, x, turn):
+        """Exact k nearest cases. Cases from the closest turns are visited first, so the k-th best
+        distance shrinks early and most other cases are abandoned after a few features."""
+        best = []
+        for r in sorted(self.rounds, key=lambda r: abs(r - turn)):
+            for i in self.rounds[r]:
+                bound = -best[0][0] if len(best) == self.k else math.inf
+                total = 0.0
+                for a, b in zip(x, self.X[i]):
+                    total += (a - b) ** 2
+                    if total >= bound:
+                        break
+                else:
+                    if len(best) < self.k:
+                        heapq.heappush(best, (-total, -i))
+                    else:
+                        heapq.heapreplace(best, (-total, -i))
+        return sorted((-d, -i) for d, i in best)
+
     def pick(self, state, allowed):
         """(move, reason): the nearest cases' majority move, or 0 when they are too far or disagree."""
         x = self._scale(state)
-        near = sorted((sum((a - b) ** 2 for a, b in zip(x, c)), i) for i, c in enumerate(self.X))[:self.k]
+        near = self._nearest(x, round(state[0] * 10))
         if math.sqrt(near[0][0]) > self.reach:
             return 0, f"new situation: nearest case at distance {math.sqrt(near[0][0]):.2f}"
         votes = {}
@@ -45,9 +69,43 @@ class Memory:
         return move, why
 
 
-def load():
-    settings = HERE / "learn" / "head.json"
+class Net:
+    """An ensemble of small networks exported by learn/train.py, run in plain Python."""
+
+    def __init__(self, kind, threshold, nets):
+        self.kind, self.threshold, self.nets = kind, threshold, nets
+
+    def _out(self, net, state):
+        x = [(v - m) / s for v, m, s in zip(state, net["mean"], net["std"])]
+        for i, (W, b) in enumerate(zip(net["W"], net["b"])):
+            x = [sum(xi * w for xi, w in zip(x, col)) + bj for col, bj in zip(zip(*W), b)]
+            if i < len(net["W"]) - 1:
+                x = [max(0.0, v) for v in x]
+        if self.kind == "label":
+            top = max(x)
+            e = [math.exp(v - top) for v in x]
+            x = [v / sum(e) for v in e]
+        return x
+
+    def pick(self, state, allowed):
+        outs = [self._out(n, state) for n in self.nets]
+        mean = [sum(col) / len(col) for col in zip(*outs)]
+        options = [m for m in allowed if m]
+        if not options:
+            return 0, "no other move allowed"
+        move = max(options, key=lambda m: mean[m])
+        unit = "probability" if self.kind == "label" else "predicted gain"
+        why = f"{NAMES[move]}: {unit} {mean[move]:+.3f} (threshold {self.threshold})"
+        if self.kind == "label" and move != max(range(len(mean)), key=lambda m: mean[m]):
+            return 0, "most likely move not allowed; " + why
+        return (move, why) if mean[move] >= self.threshold else (0, "below threshold; " + why)
+
+
+def load(settings=HERE / "learn" / "head.json"):
+    settings = Path(settings)
     if not settings.exists():
         return None
     s = json.loads(settings.read_text())
-    return Memory(HERE / "learn" / "cases.db", s["k"], s["agree"], s["reach"])
+    if s["kind"] == "memory":
+        return Memory(HERE / "learn" / "cases.db", s["k"], s["agree"], s["reach"])
+    return Net(s["kind"], s["threshold"], s["nets"])

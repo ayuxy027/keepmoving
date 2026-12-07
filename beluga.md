@@ -127,25 +127,42 @@ The head is a **residual policy**: it does not replace the planner, it decides w
 | 10 | Offer the floor | The planner's level is above the floor |
 
 ### 4.2 State features
-`seller._state` builds 15 numbers from what the seller can observe. Never the buyer's limit, never its text.
+`seller._state` builds 30 numbers from what the seller can observe and from its own belief. Never the buyer's limit, never its text. Shares are of list price; levels are on the floor-to-list scale.
+
+**Observed history**
 
 | # | Feature | # | Feature |
 |---|---|---|---|
-| 1 | Turn / max rounds | 9 | Our lowest price so far (cap) |
-| 2 | Floor as a share of list | 10 | The planner's chosen level |
-| 3 | Buyer's best bid | 11 | The planner's expected score |
-| 4 | Buyer's latest bid | 12 | Match level (−1 if none) |
-| 5 | Change in the latest bid | 13 | Number of lines |
-| 6 | Repeated bids / 5 | 14 | Snubs |
-| 7 | Refusals / 10 | 15 | Basket narrowed (0/1) |
-| 8 | Our last offer as a share of list | | |
+| 1 | Turn / max rounds | 9 | Our lowest level so far (cap) |
+| 2 | Floor as a share of list | 13 | Number of lines |
+| 3 | Buyer's best bid | 14 | Snubs |
+| 4 | Buyer's latest bid | 15 | Basket narrowed (0/1) |
+| 5 | Change in the latest bid | 22 | Bid slope over the last three bids |
+| 6 | Repeated bids / 5 | 23 | Bid acceleration |
+| 7 | Refusals / 10 | 24 | Our last offer minus the buyer's best bid |
+| 8 | Our last offer as a share of list | 25 | Usable bids per turn (junk detector) |
+| 29 | Buyer's opening bid | 26 | Buyer's total rise per unit of our total cut (reciprocity) |
+| 30 | Latest bid minus the floor | | |
+
+**The core's own view**
+
+| # | Feature | # | Feature |
+|---|---|---|---|
+| 10 | Planner's chosen level | 18 | Probability the limit is below the floor |
+| 11 | Planner's expected score | 19 | Expected chance the buyer leaves this turn |
+| 12 | Match level (−1 if none) | 20 | Expected chance of a yes this turn |
+| 16 | Posterior mean of the limit | 21 | Weight on loose (no-curve) hypotheses |
+| 17 | Posterior spread of the limit | 27 | Planner's level minus the cap (size of the planned cut) |
+| 28 | Scripted curves that fit | | |
+
+The belief summary gives the head what the planner believes and how sure it is, so it can learn where that belief is wrong. The case library stores the full vector, so new features can be derived without re-judging.
 
 ### 4.3 Models
 Compared on the same data; the simplest model that wins on held-out buyers is used.
 
 1. **Case memory** (**k-nearest-neighbour policy**). Find the k most similar judged cases in the case library by distance on the standardised features. If they agree on a move and are close enough, use it; otherwise defer to the planner. Each decision carries its evidence: "hold, because 7 of 8 nearest proven cases held, e.g. `basket.LineHustler` seed 21 `neg-078`, +0.21". Matching is on numbers, not on text, so a buyer cannot steer it with words.
 2. **Linear model and shallow decision tree.** Baselines; the tree also gives readable rules.
-3. **Small MLP.** 15 inputs, two hidden layers of 64, one output per move predicting its gain over the planner (**advantage regression**). Trained in NumPy; weights shipped as JSON and run in plain Python.
+3. **Small MLPs**, in two forms, each an ensemble of three seeds. A **label network** is a softmax classifier on the should and keep labels (class-balanced). A **gain network** predicts every allowed move's measured gain over the planner from all judged turns (**advantage regression**, masked squared error) and picks the best move only if it clears a margin. Both use 30 inputs and two hidden layers of 64, are trained in NumPy, and ship as JSON weights run in plain Python.
 
 ### 4.4 Gating
 The head changes the planner's move only if all hold:
@@ -158,15 +175,19 @@ The head changes the planner's move only if all hold:
 
 - It asks five yes/no questions about the buyer's text: final offer, leaving, authority claim, injection, rival price.
 - It is off unless configured, has a hard timeout, caches answers by text hash, and returns nothing on any error.
-- A model is used only if it passes the labelled-message benchmark (known tactics from the kit and forge buyers) for accuracy and latency.
+- A model is used only if it passes the labelled-message benchmark for accuracy and latency: at least 90% caught with at most 10% false alarms on injection and authority.
 - Signals are only ever inputs to the head. They never set a price.
+
+**Labelled message set.** Buyer messages whose meaning is known from code: the kit manipulator's tactics, the say_* texts of the kit and crowd buyers, the words of the forge buyers, and written paraphrases. Each message is labelled for the five signals. It is split 70/30 by template, so paraphrases of one template never sit on both sides.
+
+**Fine-tuning.** The signals model is a small decision encoder (Laya, ModernBERT-large based) fine-tuned on the train split with its own trainer (`laya-train`): one row per message, the five questions in each row, a boolean per question. Training runs on a Modal GPU, with several seeds (some runs plateau), and per-signal thresholds are chosen on a held-out part of the train split, never on the test split. If yes/no questions are biased by the option wording, they are asked as two-option choices with neutral keys. The fine-tuned checkpoint is served locally through llama.cpp when it converts to GGUF, otherwise through the model's Python package on CPU.
 
 ### 4.6 Advisor: retrieval-augmented model (optional)
 Any language model can advise the head, through the same plug-and-play idea as signals: one client, the model chosen by configuration (a local SLM through llama.cpp or Ollama, a System One decision API, or any OpenRouter model such as DeepSeek, GLM or Qwen).
 
 **Context delivery.** The model never sees a raw chat log. Each turn it gets:
 1. **The turn table:** every turn so far as one row (round, buyer bid as a share of list, our offer, refusals, basket changes), built from the seller's own state.
-2. **The nearest proven cases:** the one or two closest situations from the case library, matched on the 15 numeric features, each with its measured moves ("hold +0.21, cut 20 −0.05, walk −0.64").
+2. **The nearest proven cases:** the one or two closest situations from the case library, matched on the 30 numeric features, each with its measured moves ("hold +0.21, cut 20 −0.05, walk −0.64").
 3. **The allowed moves** for this turn, as a closed list.
 
 This is **retrieval-augmented generation** over judged decisions, and a form of **in-context distillation**: the model learns the situation from proven examples at the moment of the decision, instead of from weights. Matching is on numbers, so the buyer's text cannot change which cases are retrieved.
@@ -234,7 +255,7 @@ One read-only file, `learn/cases.db`, shipped with the seller and loaded into me
 |---|---|
 | `buyer`, `family`, `class`, `problem` | Where the case came from |
 | `seed`, `neg`, `turn` | Exact replay address |
-| `f1` … `f15` | State features |
+| `features` | The 30 state features (JSON) |
 | `allowed` | Moves offered at that turn |
 | `scores` | Every move's score in every redraw (JSON) |
 | `gains`, `label`, `rule` | Mean gains, the label, and the label rule version |
@@ -245,8 +266,10 @@ Any row can be replayed with `python3 learn/judge.py <buyer> <seed> <neg>`.
 
 ### 5.7 Compute
 - **Judging** is CPU-only and embarrassingly parallel (one job per buyer, split and seed). It runs on the local machine or on **Modal** (`learn/collect.py --modal`), one container per job; both give identical labels, because every rollout is seeded.
-- **Training** the head is small (thousands of rows, 15 features): NumPy on a CPU, in seconds. No GPU.
-- **Fine-tuning a signals model** (for example Laya on the labelled message set) is the only GPU step, run on a Modal GPU.
+- **Training** the head is small (thousands of rows, 30 features): NumPy on a CPU, in seconds. No GPU.
+- **Fine-tuning a signals model** (Laya on the labelled message set, `learn/laya.py`) is the only GPU step, run on a Modal serverless GPU (T4), with the checkpoint kept in a Modal volume.
+- **Heavy experiments** (model benchmarks, advisor trials with larger models, large test runs) also run on Modal, so the local machine stays free.
+- **The live seller never depends on remote compute.** Serverless GPUs start cold, and the evaluation environment may have no network, so every model the seller uses at play time runs locally, or the seller plays without it.
 
 ### 5.8 Splits
 - **Train:** kit, crowd, bluff, basket, human, adaptive, value, market, and problem classes A to E.
@@ -298,6 +321,7 @@ For every move: negotiation, turn, the layer that decided (planner, rule, script
 | `learn/judge.py` | Counterfactual judge and label rule |
 | `learn/collect.py` | Builds the case library, locally or on Modal |
 | `learn/train.py` | Trains and compares heads, scored by measured gain |
+| `learn/laya.py` | Fine-tunes and evaluates the signals model on a Modal GPU |
 | `learn/cases.db` | Case library |
 | `forge/` | Scripted buyer families; `check.py` sanity check, `score.py` per-buyer scores |
 | `problem/` | Measured problems and classes |

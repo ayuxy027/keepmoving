@@ -55,25 +55,32 @@ class Memory:
 
 
 class Net:
-    """Softmax classifier 15 -> 64 -> 64 -> 11 on clear labels, class-balanced, plain NumPy with Adam."""
+    """Inputs -> 64 -> 64 -> 11, plain NumPy with Adam.
+    kind "label": softmax classifier on clear labels, class-balanced.
+    kind "gain": regression of every allowed move's measured gain (masked squared error), all judged turns."""
 
-    def __init__(self, X, y, seed=0, epochs=400, rate=3e-3, decay=1e-4):
-        keep = y >= 0
-        X, y = X[keep], y[keep]
+    def __init__(self, X, y, seed=0, epochs=400, rate=3e-3, decay=1e-4, kind="label", allowed=None, gains=None):
+        self.kind = kind
+        if kind == "label":
+            keep = y >= 0
+            X, y = X[keep], y[keep]
+            weight = 1 / np.maximum(1, np.bincount(y, minlength=MOVES))[y]
+            weight = (weight * len(y) / weight.sum())[:, None]
+            target = np.eye(MOVES)[y]
+        else:
+            target = np.array([[g.get(a, 0.0) for a in range(MOVES)] for g in gains])
+            weight = np.array([[a in al for a in range(MOVES)] for al in allowed], dtype=float)
         self.mean, self.std = X.mean(0), X.std(0) + 1e-9
         X = (X - self.mean) / self.std
         rng = np.random.default_rng(seed)
         sizes = (X.shape[1], 64, 64, MOVES)
         self.W = [rng.normal(0, np.sqrt(2 / a), (a, b)) for a, b in zip(sizes, sizes[1:])]
         self.b = [np.zeros(b) for b in sizes[1:]]
-        weight = 1 / np.maximum(1, np.bincount(y, minlength=MOVES))[y]
-        weight *= len(y) / weight.sum()
-        target = np.eye(MOVES)[y]
         m = [np.zeros_like(p) for p in self.W + self.b]
         v = [np.zeros_like(p) for p in self.W + self.b]
         for step in range(1, epochs + 1):
             acts = self._forward(X)
-            grad = (acts[-1] - target) * weight[:, None] / len(y)
+            grad = (acts[-1] - target) * weight / len(X)
             grads_W, grads_b = [], []
             for i in range(len(self.W) - 1, -1, -1):
                 grads_W.insert(0, acts[i].T @ grad + decay * self.W[i])
@@ -91,6 +98,8 @@ class Net:
             z = acts[-1] @ W + b
             if i < len(self.W) - 1:
                 acts.append(np.maximum(z, 0))
+            elif self.kind == "gain":
+                acts.append(z)
             else:
                 e = np.exp(z - z.max(1, keepdims=True))
                 acts.append(e / e.sum(1, keepdims=True))
@@ -101,12 +110,30 @@ class Net:
 
 
 def net_picks(nets, X, allowed, sure):
+    """Label nets: the most likely move if its probability reaches `sure`. Gain nets: the move with the
+    highest predicted gain if it beats the planner by at least `sure`."""
     p = np.mean([n.probs(X) for n in nets], axis=0)
     out = []
     for row, a in zip(p, allowed):
+        if nets[0].kind == "gain":
+            row = np.array([row[m] if m in a and m else -np.inf for m in range(MOVES)])
         move = int(row.argmax())
         out.append(move if move and move in a and row[move] >= sure else 0)
     return out
+
+
+def export(results):
+    """Write the best head of each kind to learn/head-<kind>.json, for learn/head.json and online tests."""
+    for kind in ("memory", "net", "gain-net"):
+        _, name, head = next(r for r in results if r[1].startswith(kind))
+        if kind == "memory":
+            out = {"kind": "memory", "k": head.k, "agree": head.agree, "reach": head.reach}
+        else:
+            nets, threshold = head
+            out = {"kind": nets[0].kind, "threshold": threshold, "nets": [
+                {"mean": n.mean.tolist(), "std": n.std.tolist(), "W": [w.tolist() for w in n.W],
+                 "b": [b.tolist() for b in n.b]} for n in nets]}
+        (ROOT / "learn" / f"head-{kind}.json").write_text(json.dumps(out))
 
 
 def main():
@@ -127,13 +154,18 @@ def main():
     for sure in (0.5, 0.7, 0.85, 0.95):
         picks = net_picks(nets, va[0], va[1], sure)
         results.append((score(picks, va[1], va[2]), f"net x3 sure={sure}", (nets, sure)))
+    gain_nets = [Net(tr[0], tr[3], seed=s, kind="gain", allowed=tr[1], gains=tr[2]) for s in range(3)]
+    for margin in (0.02, 0.05, 0.1, 0.2):
+        picks = net_picks(gain_nets, va[0], va[1], margin)
+        results.append((score(picks, va[1], va[2]), f"gain-net x3 margin={margin}", (gain_nets, margin)))
 
     results.sort(key=lambda r: -r[0][0])
     print("\nvalidation (mean gain per turn, share of turns that lost, share of turns changed):")
     for (gain, lost, changed), name, _ in results[:8]:
         print(f"  {name:34} {gain:+.4f}  lost {lost:.1%}  changed {changed:.1%}")
 
-    for kind in ("memory", "net"):
+    export(results)
+    for kind in ("memory", "net", "gain-net"):
         (gain, _, _), name, head = next(r for r in results if r[1].startswith(kind))
         if kind == "memory":
             picks = [head.pick(x, a) for x, a in zip(te[0], te[1])]

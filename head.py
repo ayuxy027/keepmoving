@@ -84,8 +84,10 @@ class Memory:
         members = [m for m in allowed if m and GROUP[m] == group]
         if group == 0:
             return 0, f"{votes[0]} of {self.k} nearest cases keep the planner's move"
-        if votes[group] < self.agree * self.k or not members:
+        if votes[group] < self.agree * self.k:
             return 0, f"no clear vote among the {self.k} nearest cases: {votes}"
+        if not members:
+            return 0, f"{votes[group]} of {self.k} nearest cases favour a move that is not allowed this turn, so the planner's move stands"
         gain = {m: sum(self.cases[i][2].get(str(m), 0.0) for _, i in near) / len(near) for m in members}
         move = max(members, key=gain.get)
         where = next(self.cases[i][1] for _, i in near if GROUP[self.cases[i][0]] == group)

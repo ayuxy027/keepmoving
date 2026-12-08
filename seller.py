@@ -10,7 +10,7 @@ TRIM_RISK = 0.85
 FALLING = 0.005
 PERSONAS = True
 ACTIONS = head.NAMES
-HEAD = None
+HEAD = head.load()
 SIGNALS = Signals()
 SHIFTS = {1: 0.05, 2: 0.10, 3: 0.20, 4: 0.35, 5: 0.50}
 
@@ -175,12 +175,13 @@ class Seller:
         matched = shop.fit(basket, target) if target is not None else None
         bid_ok = shop.legal(self.bid)
         allowed = [0] + [k for k, d in SHIFTS.items() if level - d >= 0] + ([6] if matched is not None and matched <= self.cap else [])
-        allowed += ([7] if bid_ok else []) + [8] + ([9] if self.cap > level else []) + ([10] if level > 0 else [])
+        takes = bid_ok and shop.profit(self.bid) / potential >= score
+        allowed += ([7] if bid_ok else []) + [8] + ([9] if self.cap > level and not takes else []) + ([10] if level > 0 else [])
         choice = self.steer(self._state(basket, level, score, potential, matched, guesses), allowed) or None
         guard = self._guard(basket)
         if guard is not None:
-            level, bid_ok = max(level, min(guard, self.cap)), False
-        if choice == 7 or (choice is None and bid_ok and shop.profit(self.bid) / potential >= score):
+            level, bid_ok, takes = max(level, min(guard, self.cap)), False, False
+        if choice == 7 or (choice is None and takes):
             return {"type": "accept", "text": "Agreed. Thank you."}
         if choice == 8 or (choice is None and score <= 0 and self.turn >= self.rounds):
             return {"type": "walk_away", "text": "We can't agree on a price, so I'll stop here. Thank you."}

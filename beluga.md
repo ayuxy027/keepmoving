@@ -123,7 +123,7 @@ The head is a **residual policy**: it does not replace the planner, it decides w
 | 6 | Match the buyer's best bid | The matched level is at or below our last price |
 | 7 | Accept the buyer's bid | The bid passes the shield |
 | 8 | Walk away | Always |
-| 9 | Hold the last price | Our last price is above the planner's level |
+| 9 | Hold the last price | Our last price is above the planner's level, and the planner would not accept the bid (a buyer whose acceptable bid is answered with an unmoved price may leave) |
 | 10 | Offer the floor | The planner's level is above the floor |
 
 ### 4.2 State features
@@ -166,7 +166,10 @@ Compared on the same data; the simplest model that wins on held-out buyers is us
 2. **Linear model and shallow decision tree.** Baselines; the tree also gives readable rules.
 3. **Small MLPs**, in two forms, each an ensemble of three seeds. A **label network** is a softmax classifier on the should and keep labels (class-balanced). A **gain network** predicts every allowed move's measured gain over the planner from all judged turns (**advantage regression**, masked squared error) and picks the best move only if it clears a margin. Both use 30 inputs and two hidden layers of 64, are trained in NumPy, and ship as JSON weights run in plain Python.
 
-### 4.4 Gating
+### 4.4 Default head and gating
+The shipped head (`learn/head.json`) is grouped case memory with k = 9 and 80% agreement over the train and validation cases of `learn/cases.db`. It was chosen because it was not worse on any suite (kit, crowd, GLM and Qwen buyers) while gaining on the hard generated and held-out families; looser settings gained more there but dipped within noise elsewhere.
+
+
 The head changes the planner's move only if all hold:
 - the predicted gain beats the planner by a **margin** tuned on the validation split;
 - an **ensemble** (several seeds, or case memory and MLP together) agrees;

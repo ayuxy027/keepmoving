@@ -1,5 +1,6 @@
 import head
 import persona
+from signals import Signals
 from belief import Belief
 from plan import quote
 from shop import Shop, rows
@@ -10,6 +11,7 @@ FALLING = 0.005
 PERSONAS = True
 ACTIONS = head.NAMES
 HEAD = None
+SIGNALS = Signals()
 SHIFTS = {1: 0.05, 2: 0.10, 3: 0.20, 4: 0.35, 5: 0.50}
 
 
@@ -21,6 +23,7 @@ class Seller:
     def start(self, negotiation_id):
         self.basket, self.belief, self.bid, self.offer = {}, None, None, None
         self.cap, self.turn, self.note, self.ledger, self.persona, self.sure = 1.0, 0, "", [], None, False
+        self.signals = {}
         self.asked, self.heard, self.shown, self.offer_share = {}, [], {}, 1.0
 
     def respond(self, message):
@@ -30,6 +33,8 @@ class Seller:
         items = message.get("items")
         self._listen(message.get("type"), items)
         self._recognise(message.get("type"), message.get("text"))
+        if SIGNALS.on and (read := SIGNALS.read(message.get("text"))):
+            self.signals[self.turn] = read
         if not self.basket:
             if rows(items) or self.turn >= self.rounds:
                 return {"type": "walk_away", "text": f"Sorry, I can't supply that request. {self.note}".strip()}

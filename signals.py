@@ -16,11 +16,12 @@ LIMIT = 2000
 
 
 class Signals:
-    def __init__(self, url=None, model=None, key=None, deadline=0.3):
+    def __init__(self, url=None, model=None, key=None, deadline=None):
         self.url = url if url is not None else os.environ.get("SIGNALS_URL", "")
         self.model = model or os.environ.get("SIGNALS_MODEL", "")
         self.key = key if key is not None else os.environ.get("SIGNALS_KEY", "")
-        self.deadline, self.saved, self.failures = deadline, {}, 0
+        self.deadline = deadline if deadline is not None else float(os.environ.get("SIGNALS_DEADLINE", "0.3"))
+        self.saved, self.failures = {}, 0
 
     @property
     def on(self):

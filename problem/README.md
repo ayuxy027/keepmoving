@@ -29,3 +29,8 @@ Notes for training data:
 - Several basket buyers play the same negotiation on single-item cases (for example neg-076 and neg-078 for LineHustler, DropsLine, ShrinksLate and OverAsker). Remove duplicates before training.
 - The value buyers AllOrNothing, RupeeBudget and SmallBasketHappy give the same measured moves on these cases too.
 - Problem 20 turns are labelled 'keep' or left out, never as a change.
+
+Head and advisor experiments (Dec 8):
+- Case memory (k=5, 80% agreement, grouped moves) gains on hard generated families (+0.90 held-out, 95% interval +0.33 to +1.46) but is about 0 on the Round 1 suites and on GLM/Qwen buyers, so it ships off.
+- functionBeluga (Hammer 2.0 0.5B, LoRA on the case library): cycle 1 (exact labels) reached +0.001 per turn on validation after one epoch and changed 58% of moves; cycle 2 (grouped tools, soft targets, 10,300 rows) collapsed to always calling plan. About 0.8 s per turn on a GPU. Stopped; numeric case memory is better and 250 times faster.
+- Curve-only kit recognition held the price for some LLM buyers and busy ones left (about -0.5 on GLM and Qwen); removed once message-template recognition covered the kit.

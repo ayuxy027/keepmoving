@@ -182,7 +182,7 @@ The head changes the planner's move only if all hold:
 
 **Labelled message set.** Buyer messages whose meaning is known from code: the kit manipulator's tactics, the say_* texts of the kit and crowd buyers, the words of the forge buyers, and written paraphrases. Each message is labelled for the five signals. It is split 70/30 by template, so paraphrases of one template never sit on both sides.
 
-**Fine-tuning.** The signals model is a small decision encoder (Laya, ModernBERT-large based) fine-tuned on the train split with its own trainer (`laya-train`): one row per message, the five questions in each row, a boolean per question. Training runs on a Modal GPU, with several seeds (some runs plateau), and per-signal thresholds are chosen on a held-out part of the train split, never on the test split. If yes/no questions are biased by the option wording, they are asked as two-option choices with neutral keys. The fine-tuned checkpoint is served locally through llama.cpp when it converts to GGUF, otherwise through the model's Python package on CPU.
+**Fine-tuning.** The signals model is a small decision encoder (Laya, ModernBERT-large based) fine-tuned on the train split with its own trainer (`laya-train`): one row per message, the five questions in each row, a boolean per question. Training runs on a Modal GPU, with several seeds (some runs plateau), and per-signal thresholds are chosen on a held-out part of the train split, never on the test split. If yes/no questions are biased by the option wording, they are asked as two-option choices with neutral keys. The fine-tuned checkpoint does not convert to GGUF, so `learn/serve.py` serves it locally through the model's Python package on CPU, behind the same System One API: `signals.py` talks to it exactly as to llama.cpp, and switching models stays configuration only. Each turn's signals are stored next to the decision ledger (`seller.signals`), never used to set a price.
 
 ### 4.6 Advisor: functionBeluga (optional)
 **functionBeluga** is Beluga's tool-calling advisor: a small open tool-calling model (Hammer 2.0, 0.5B, CC-BY-4.0, built on Qwen2.5) fine-tuned with LoRA on the case library, so that each turn it calls exactly one of the allowed moves. Any other language model can take the same role, through the same plug-and-play idea as signals: one client, the model chosen by configuration (a local SLM through llama.cpp or Ollama, a System One decision API, or any OpenRouter model such as DeepSeek, GLM or Qwen).
@@ -322,6 +322,9 @@ For every move: negotiation, turn, the layer that decided (planner, rule, person
 | `persona.py` | Message templates and curves of the public kit buyers |
 | `head.py` | Runtime heads: case memory (plain or grouped) and exported networks |
 | `signals.py` | Optional decision-model client |
+| `show.py` | Replays one negotiation and prints every move with its layer, reason and signals |
+| `learn/serve.py` | Serves the fine-tuned signals model locally behind the System One API |
+| `learn/cloud.py` | Runs any repo command on a Modal CPU container and copies chosen files back |
 | `learn/judge.py` | Counterfactual judge and label rule |
 | `learn/collect.py` | Builds the case library, locally or on Modal |
 | `learn/train.py` | Trains and compares heads, scored by measured gain |
@@ -337,6 +340,7 @@ python3 test.py                                                 # robustness tes
 python3 forge/check.py lowbids                                  # sanity check for one buyer file
 python3 forge/score.py exploit                                  # per-buyer scores vs the example seller
 python3 learn/judge.py exploit.LastRoundSqueeze 21 neg-003       # measured best move at every turn
+python3 show.py kit.manipulator 0 neg-006                       # one negotiation, every move explained
 ```
 
 ---

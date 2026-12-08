@@ -181,6 +181,8 @@ class Seller:
         guard = self._guard(basket)
         if guard is not None:
             level, bid_ok, takes = max(level, min(guard, self.cap)), False, False
+            self._note("persona", "opening matches the public cooperative template: price kept above its highest "
+                                  "possible limit (opening bid / 0.92) and its bid not accepted until a second message confirms it")
         if choice == 7 or (choice is None and takes):
             return {"type": "accept", "text": "Agreed. Thank you."}
         if choice == 8 or (choice is None and score <= 0 and self.turn >= self.rounds):

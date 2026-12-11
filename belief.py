@@ -8,6 +8,7 @@ POINTS = 12
 LOOSE = 0.25
 FIT = 0.35
 SPREAD = 0.12
+DECAY = 0.5  # how much each repeated bid narrows the room above the best bid
 QUITS = 0.01
 DRIFTS = 0.12
 NO_DEAL = 0.15
@@ -121,7 +122,7 @@ class Belief:
         return out
 
     def _loose(self):
-        low, spread = max(0.8 * self.floor, self.best), SPREAD * 0.5 ** self.repeats
+        low, spread = max(0.8 * self.floor, self.best), SPREAD * DECAY ** self.repeats
         luck = LOOSE * FIT ** max(0, len(self.bids) - 1)
         if low >= 1:
             return [Guess(luck, low, None, None)]

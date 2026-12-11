@@ -213,3 +213,25 @@ Kit 56.74 and crowd 49.77 are unchanged (on Modal). The official run is 59.1, an
 - OpenRouter: $0.17 of the $0.50 cap (hostile buyers). The start-turn referee runs came entirely from the cache ($0).
 - Modal: the first wide run was lost when the laptop's connection to Modal dropped (about $1). After that, all runs
   were cloud-orchestrated: 140,000 buyers, the rechecks and 2 bench containers, an estimated $3-4 in total.
+
+## 7. Belief calibration (tested, not shipped)
+`learn/calibrate.py` replays 738 saved LLM negotiations (seed 7 and hostile runs; the referee seeds stay unseen) into
+the belief and scores it against each buyer's true limit after every message (2,981 states).
+- **Shipped belief:** unbiased on average (bias −0.002, 50.2% of probability below the truth), but the per-style
+  biases cancel:
+  - it reads anchor and stubborn buyers as poorer (64% below the truth, bias −0.03 / −0.02);
+  - it reads friendly and busy buyers as richer (33–34% below, bias +0.02 / +0.03).
+- **Grid of 216 settings** (noise, curve-vs-loose decay `FIT`, `SPREAD`, `LOOSE`, the repeat decay `DECAY`): the best
+  raises the log score from −1.711 to −1.616. It is more accurate on 7 of 9 styles, most for stubborn
+  (−2.28 → −1.90) and injector buyers.
+- **Full games:**
+
+  | Setting | Domain | Red team | Kit | Official run | Referee seeds 77 / 78 |
+  |---|---|---|---|---|---|
+  | All four constants | +0.49 | +3.92 | 53.85 (241 deadlocks) | 57.0 (18 deadlocks) | **−1.03 / −1.23** |
+  | Only `LOOSE` + `DECAY` | +0.17 (noise) | +0.35 (noise) | 56.62 (5 deadlocks) | 59.1 | not run |
+
+  `FIT` alone causes the deadlocks.
+- **Not shipped.** A more accurate belief, and scripted wins, did not carry over to LLM buyers: the planner's other
+  constants are tuned around the current belief. The repeat decay is now a named constant (`DECAY = 0.5`, unchanged).
+  OpenRouter spend for this step: $0.06.

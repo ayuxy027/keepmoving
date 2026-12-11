@@ -1,9 +1,11 @@
+import os
+
 import head
 import persona
 from signals import Signals
 from belief import Belief
 from plan import quote
-from shop import Shop, rows
+from shop import Shop, rows, whole
 
 TRIM_FROM = 5
 TRIM_RISK = 0.85
@@ -13,11 +15,20 @@ ACTIONS = head.NAMES
 HEAD = head.load()
 SIGNALS = Signals()
 SHIFTS = {1: 0.05, 2: 0.10, 3: 0.20, 4: 0.35, 5: 0.50}
+COUNTER_ON = os.environ.get("SELLER_COUNTER", "1") != "0"  # counter once (move 11) instead of accepting an acceptable bid
+VETO = os.environ.get("SELLER_VETO", "1") != "0"  # Melon vetoes the counter when its nearest judged cases say it loses
+VETO_Z = 1.0
+COUNTER_FROM = int(os.environ.get("SELLER_COUNTER_FROM", "1"))  # earliest turn for the counter (experiment)
+COUNTER = 0.3  # move 11: counter once, this share of the way from an acceptable bid back to our last offer
 
 
 class Seller:
     def __init__(self, store, policy):
         self.shop, self.rounds = Shop(store, policy), policy["max_rounds"]
+        named = {}
+        for sku, row in store.items():
+            named.setdefault(str(row.get("name", "")).strip().lower(), []).append(sku)
+        self.names = {n: v[0] for n, v in named.items() if n and len(v) == 1}
         self.start(None)
 
     def start(self, negotiation_id):
@@ -25,18 +36,22 @@ class Seller:
         self.cap, self.turn, self.note, self.ledger, self.persona, self.sure = 1.0, 0, "", [], None, False
         self.signals = {}
         self.asked, self.heard, self.shown, self.offer_share = {}, [], {}, 1.0
+        self.countered = False
 
     def respond(self, message):
         message = message if isinstance(message, dict) else {}
         given = message.get("round")
         self.turn = given if isinstance(given, int) and not isinstance(given, bool) else self.turn + 1
-        items = message.get("items")
-        self._listen(message.get("type"), items)
-        self._recognise(message.get("type"), message.get("text"))
+        raw, items, kind = message.get("items"), self._clean(message.get("items")), message.get("type")
+        if kind not in ("request", "counter", "accept", "walk_away", "message") and rows(items):
+            kind = "counter" if self.basket else "request"  # unknown or missing type, but it carries lines
+        self._listen(kind, items, raw)
+        self._recognise(kind, message.get("text"))
         if SIGNALS.on and (read := SIGNALS.read(message.get("text"))):
             self.signals[self.turn] = read
         if not self.basket:
-            if rows(items) or self.turn >= self.rounds:
+            known = rows(items) and all(i["sku"] in self.shop.store and whole(i.get("qty")) for i in rows(items))
+            if known or self.turn >= self.rounds:  # a readable request we truly cannot sell (stock, floor), or no time left
                 return {"type": "walk_away", "text": f"Sorry, I can't supply that request. {self.note}".strip()}
             return {"type": "message", "text": "Please send the product codes and quantities you would like."}
         move = self._decide()
@@ -44,11 +59,26 @@ class Seller:
             self._note("planner", f"expected-score move: {move['type']}")
         return move
 
-    def _listen(self, kind, items):
+    def _clean(self, items):
+        """Read what the buyer clearly meant: SKU in any case or as a unique product name, quantity '2' or 2.0."""
+        if not isinstance(items, list):
+            return items
+        out = []
+        for i in items:
+            if isinstance(i, dict) and isinstance(i.get("sku"), str):
+                i, key = dict(i), i["sku"].strip()
+                i["sku"] = key.upper() if key.upper() in self.shop.store else self.names.get(key.lower(), key)
+                q = i.get("qty")
+                if isinstance(q, float) and q.is_integer() or isinstance(q, str) and q.strip().isdigit():
+                    i["qty"] = int(float(q))
+            out.append(i)
+        return out
+
+    def _listen(self, kind, items, raw=None):
         if kind not in ("request", "counter"):
             return
-        if isinstance(items, list) and items and all(isinstance(i, dict) and "unit_price" in i for i in items):
-            self.bid = items
+        if isinstance(raw, list) and raw and all(isinstance(i, dict) and "unit_price" in i for i in raw):
+            self.bid = raw  # only the buyer's own lines, exactly as sent, can ever be accepted
         if not self.basket:
             self.basket, self.note = self.shop.basket(items), self.shop.shortages(items)
             if not self.basket:
@@ -87,11 +117,8 @@ class Seller:
         return None
 
     def steer(self, state, allowed):
-        if HEAD is None:
-            return None
-        move, why = HEAD.pick(state, allowed)
-        self._note("head" if move else "planner", why)
-        return move or None
+        """Hook for learn/judge.py, which forces moves through it. The seller itself returns None: planner and rules."""
+        return None
 
     def _note(self, layer, why):
         self.ledger.append({"turn": self.turn, "layer": layer, "why": why})
@@ -177,12 +204,25 @@ class Seller:
         allowed = [0] + [k for k, d in SHIFTS.items() if level - d >= 0] + ([6] if matched is not None and matched <= self.cap else [])
         takes = bid_ok and shop.profit(self.bid) / potential >= score
         allowed += ([7] if bid_ok else []) + [8] + ([9] if self.cap > level and not takes else []) + ([10] if level > 0 else [])
-        choice = self.steer(self._state(basket, level, score, potential, matched, guesses), allowed) or None
         guard = self._guard(basket)
+        counter = self._counter(basket, COUNTER) if takes and guard is None else None
+        allowed += [11] if counter is not None else []
+        # the head may not override the cooperative guard (it would cut or accept below the guarded price)
+        state = self._state(basket, level, score, potential, matched, guesses)
+        choice = None if guard is not None else self.steer(state, allowed) or None
+        if VETO and counter is not None and HEAD is not None:
+            est = HEAD.estimate(state, 11)
+            if est and est[0] + VETO_Z * est[1] < 0:
+                self._note("head", f"counter vetoed: mean gain {est[0]:+.3f} over {est[2]} nearest judged turns")
+                counter = None
         if guard is not None:
             level, bid_ok, takes = max(level, min(guard, self.cap)), False, False
             self._note("persona", "opening matches the public cooperative template: price kept above its highest "
                                   "possible limit (opening bid / 0.92) and its bid not accepted until a second message confirms it")
+        if choice == 11 or (choice is None and takes and COUNTER_ON and counter is not None):
+            self.countered = True
+            self._note("rule", "acceptable bid: countered once, 30% of the way back to our last offer")
+            return self._offer(basket, counter) or {"type": "accept", "text": "Agreed. Thank you."}
         if choice == 7 or (choice is None and takes):
             return {"type": "accept", "text": "Agreed. Thank you."}
         if choice == 8 or (choice is None and score <= 0 and self.turn >= self.rounds):
@@ -199,6 +239,19 @@ class Seller:
             level = matched
             self._note("rule", "falling or junk bids: matched the buyer's best clean bid")
         return self._offer(basket, level) or {"type": "walk_away", "text": "Sorry, I can't make a valid offer."}
+
+    def _counter(self, basket, share):
+        """The level of a one-time counter `share` of the way from an acceptable bid back to our last offer, or None."""
+        if self.countered or self.turn > self.rounds - 2 or self.turn < COUNTER_FROM:
+            return None
+        bid = self.shop.offered(self.bid, basket)
+        if bid is None:
+            return None
+        target = bid + share * (self.offer_share * self.shop.listed(basket) - bid)
+        level = self.shop.fit(basket, target) if target > bid else None
+        if level is None or level > self.cap or self.shop.profit(self.shop.quote(basket, level)) <= self.shop.profit(self.bid):
+            return None
+        return level
 
     def _offer(self, basket, level):
         items = self.shop.quote(basket, level)

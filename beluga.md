@@ -318,23 +318,26 @@ For every move: negotiation, turn, the layer that decided (planner, rule, person
 
 | File | Role |
 |---|---|
-| `seller.py` | Entry point; rules, persona play, `steer` hook, state features, decision ledger |
+| `seller.py` | Entry point; rules, persona play, the one-time counter (move 11) and Melon's veto, `steer` hook for the judge, state features, decision ledger |
 | `belief.py` | Posterior over buyer hypotheses; curve fit used by persona recognition |
 | `plan.py` | Expected-score planner |
 | `shop.py` | Parsing, pricing levels, shield |
 | `persona.py` | Message templates and curves of the public kit buyers |
-| `head.py` | Runtime heads: case memory (plain or grouped) and exported networks |
+| `head.py` | Melon: measured gains of the nearest judged turns, used to veto the counter |
 | `signals.py` | Optional decision-model client |
 | `show.py` | Replays one negotiation and prints every move with its layer, reason and signals |
 | `learn/serve.py` | Serves the fine-tuned signals model locally behind the System One API |
 | `learn/cloud.py` | Runs any repo command on a Modal CPU container and copies chosen files back |
 | `learn/judge.py` | Counterfactual judge and label rule |
-| `learn/collect.py` | Builds the case library, locally or on Modal |
-| `learn/train.py` | Trains and compares heads, scored by measured gain |
+| `learn/collect.py`, `learn/collect_v2.py` | Build the case libraries on Modal (`collect_v2`: every turn of domain and red-team buyers) |
+| `learn/melon.py` | Trains Melon (family cross-validation, at most 5% losing picks) → `learn/head.json` |
+| `learn/habits.py` | Measures the GLM/Qwen buyers' habits from saved transcripts |
+| `learn/domainbench.py` | Per-buyer benchmark against the best possible score, for paired comparisons |
+| `learn/redteam.py`, `learn/evolve.py`, `learn/evolve_report.py` | Red team: random search, then evolutionary search on Modal (100k+ buyers) |
+| `learn/jury.py` | Jury-style format attacks on the message protocol |
 | `learn/laya.py` | Fine-tunes and evaluates the signals model on a Modal GPU |
-| `learn/caller.py` | Fine-tunes and evaluates functionBeluga on a Modal GPU |
-| `learn/cases.db` | Case library |
-| `forge/` | Scripted buyer families; `check.py` sanity check, `score.py` per-buyer scores |
+| `learn/cases.db`, `learn/cases-v3.db` | Case libraries (scripted families; domain and red-team buyers with the counter move) |
+| `forge/` | Scripted buyer families; `domain.py` (37 domain-randomised archetypes), `redteam.py`; `check.py`, `score.py` |
 | `problem/` | Measured problems and classes |
 
 ```bash

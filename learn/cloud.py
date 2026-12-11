@@ -1,7 +1,7 @@
 """Run a repo command on a Modal CPU container and bring chosen files back.
 
     uv run --python 3.11 --with modal python learn/cloud.py [--cpu 32] [--get learn/head-memory.json,...]
-        [--mount /local/dir] -- python3 learn/train.py
+        [--mount /local/dir] -- python3 bench.py kit
 
 The repo is copied into the container (no .git, .env or caches). --mount adds a local folder at /root/mount.
 --get lists repo-relative files to copy back after the command. MODAL_PROFILE picks the account.
@@ -26,7 +26,7 @@ def main():
             mount = value
     command = args[1:]
     image = modal.Image.debian_slim(python_version="3.11").pip_install("numpy").add_local_dir(
-        ROOT, "/root/agentx", ignore=["**/.git", "**/__pycache__", ".env", ".cache", "learn/cases.tmp"])
+        ROOT, "/root/agentx", ignore=["**/.git", "**/__pycache__", ".env", ".cache", "learn/cases.tmp", "learn/functionBeluga"])
     if mount:
         image = image.add_local_dir(mount, "/root/mount")
     app = modal.App("beluga-cloud")

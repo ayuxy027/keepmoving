@@ -40,6 +40,8 @@ def origin(name):
 
 
 def job(args):
+    import seller
+    seller.COUNTER_ON = seller.VETO = False  # labels are measured against the planner alone, as in cases.db and cases-v3.db
     name, split, seed, n, budget = args
     store, policy = load_store(), load_policy()
     cls, cases = judge.cases(name, seed, n)
@@ -65,7 +67,8 @@ def remote(jobs):
     import modal
     app = modal.App("beluga-collect")
     image = modal.Image.debian_slim(python_version="3.11").add_local_dir(
-        ROOT, "/root/agentx", ignore=["**/.git", "**/__pycache__", "learn/cases.*", ".env", ".cache"])
+        ROOT, "/root/agentx", ignore=["**/.git", "**/__pycache__", "learn/cases.*", "learn/cases-v*.db", ".env", ".cache",
+                                      "learn/functionBeluga", "learn/head*.json"])  # no head: rollouts are planner-only
 
     @app.function(image=image, cpu=1.0, memory=1024, timeout=3600, serialized=True)
     def run(args):

@@ -1,8 +1,9 @@
-"""Beluga heads: case memory over learn/cases.db, or an exported network ensemble.
+"""Melon, Beluga's head: decisions from the measured gains of the nearest judged turns (learn/melon.py trains it).
 
-The seller uses a head only when seller.HEAD is set, for example to head.load(). learn/head.json (written
-by learn/train.py) says which head and settings: case memory, or an exported network ensemble. Pure
-standard library: the seller needs no NumPy at runtime.
+For each allowed move, Melon takes the mean measured gain over the planner among the k nearest judged turns where
+that move was allowed, and its standard error. The seller uses Melon in one place by default: it vetoes the
+one-time counter (move 11) when the nearest cases say countering loses (seller.VETO). learn/head.json holds the
+settings; the cases come from the SQLite libraries it names. Pure standard library: no NumPy at runtime.
 """
 import heapq
 import json
@@ -11,33 +12,37 @@ import sqlite3
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-NAMES = ("plan", "down5", "down10", "down20", "down35", "down50", "match", "accept", "walk", "hold", "floor")
-GROUP = (0, 1, 1, 2, 2, 2, 3, 4, 5, 6, 7)
+NAMES = ("plan", "down5", "down10", "down20", "down35", "down50", "match", "accept", "walk", "hold", "floor", "counter")
 
 
-class Memory:
-    def __init__(self, db, k, agree, reach, last=True, grouped=False, splits=("train", "validation")):
-        rows = sqlite3.connect(f"file:{db}?mode=ro", uri=True).execute(
-            f"select features, label, buyer, seed, neg, turn, gains from cases where label >= 0 and split in "
-            f"({','.join('?' * len(splits))})", splits).fetchall()
+class Melon:
+    def __init__(self, dbs, k, z, margin, weights, splits=("train", "validation")):
+        rows = []
+        for db in dbs:
+            rows += sqlite3.connect(f"file:{HERE / db}?mode=ro", uri=True).execute(
+                f"select features, allowed, gains, buyer, seed, neg, turn from cases where split in "
+                f"({','.join('?' * len(splits))})", splits).fetchall()
         X = [json.loads(r[0]) for r in rows]
         n = len(X)
         self.mean = [sum(c) / n for c in zip(*X)]
         self.std = [math.sqrt(sum((v - m) ** 2 for v in c) / n) + 1e-9 for c, m in zip(zip(*X), self.mean)]
+        self.keep = [j for j, w in enumerate(weights) if w > 0]
+        self.root = [math.sqrt(weights[j]) for j in self.keep]
         self.X = [self._scale(x) for x in X]
+        self.gains = [{int(a): json.loads(r[2]).get(str(a), 0.0) for a in json.loads(r[1]) if a} for r in rows]
+        self.where = [f"{r[3]} seed {r[4]} {r[5]} turn {r[6]}" for r in rows]
         self.rounds = {}
         for i, x in enumerate(X):
             self.rounds.setdefault(round(x[0] * 10), []).append(i)
-        self.cases = [(r[1], f"{r[2]} seed {r[3]} {r[4]} turn {r[5]}", json.loads(r[6])) for r in rows]
-        self.k, self.agree, self.reach, self.last, self.grouped = k, agree, reach, last, grouped
+        self.k, self.z, self.margin = k, z, margin
 
     def _scale(self, x):
-        return [(v - m) / s for v, m, s in zip(x, self.mean, self.std)]
+        return [max(-5.0, min(5.0, (x[j] - self.mean[j]) / self.std[j])) * r for j, r in zip(self.keep, self.root)]
 
-    def _nearest(self, x, turn):
-        """Exact k nearest cases. Cases from the closest turns are visited first, so the k-th best
-        distance shrinks early and most other cases are abandoned after a few features."""
-        best = []
+    def _nearest(self, state):
+        """Exact k nearest cases. Cases from the closest turns are visited first, so the k-th best distance shrinks
+        early and most other cases are abandoned after a few features."""
+        x, turn, best = self._scale(state), round(state[0] * 10), []
         for r in sorted(self.rounds, key=lambda r: abs(r - turn)):
             for i in self.rounds[r]:
                 bound = -best[0][0] if len(best) == self.k else math.inf
@@ -53,84 +58,21 @@ class Memory:
                         heapq.heapreplace(best, (-total, -i))
         return sorted((-d, -i) for d, i in best)
 
-    def pick(self, state, allowed):
-        """(move, reason): the nearest cases' majority move, or 0 when they are too far or disagree."""
-        if state[0] >= 1 and not self.last:
-            return 0, "head is off on the last turn"
-        x = self._scale(state)
-        near = self._nearest(x, round(state[0] * 10))
-        if math.sqrt(near[0][0]) > self.reach:
-            return 0, f"new situation: nearest case at distance {math.sqrt(near[0][0]):.2f}"
-        if self.grouped:
-            return self._grouped(near, allowed)
-        votes = {}
-        for _, i in near:
-            votes[self.cases[i][0]] = votes.get(self.cases[i][0], 0) + 1
-        move = max(votes, key=votes.get)
-        label, where, gains = self.cases[next(i for _, i in near if self.cases[i][0] == move)]
-        why = f"{votes[move]} of {self.k} nearest cases say {NAMES[move]}, e.g. {where} ({gains.get(str(move), 0.0):+.2f})"
-        if move not in allowed or votes[move] < self.agree * self.k:
-            return 0, "no clear vote: " + why
-        return move, why
+    @staticmethod
+    def _stats(g):
+        mean = sum(g) / len(g)
+        return mean, math.sqrt(sum((x - mean) ** 2 for x in g) / (len(g) - 1) / len(g))
 
-
-    def _grouped(self, near, allowed):
-        """Vote on a move group; inside it, take the move with the best mean measured gain among the neighbours."""
-        votes = {}
-        for _, i in near:
-            g = GROUP[self.cases[i][0]]
-            votes[g] = votes.get(g, 0) + 1
-        group = max(votes, key=votes.get)
-        members = [m for m in allowed if m and GROUP[m] == group]
-        if group == 0:
-            return 0, f"{votes[0]} of {self.k} nearest cases keep the planner's move"
-        if votes[group] < self.agree * self.k:
-            return 0, f"no clear vote among the {self.k} nearest cases: {votes}"
-        if not members:
-            return 0, f"{votes[group]} of {self.k} nearest cases favour a move that is not allowed this turn, so the planner's move stands"
-        gain = {m: sum(self.cases[i][2].get(str(m), 0.0) for _, i in near) / len(near) for m in members}
-        move = max(members, key=gain.get)
-        where = next(self.cases[i][1] for _, i in near if GROUP[self.cases[i][0]] == group)
-        return move, f"{votes[group]} of {self.k} nearest cases chose this kind of move, e.g. {where}; {NAMES[move]} has their best mean gain ({gain[move]:+.2f})"
-
-
-class Net:
-    """An ensemble of small networks exported by learn/train.py, run in plain Python."""
-
-    def __init__(self, kind, threshold, nets):
-        self.kind, self.threshold, self.nets = kind, threshold, nets
-
-    def _out(self, net, state):
-        x = [(v - m) / s for v, m, s in zip(state, net["mean"], net["std"])]
-        for i, (W, b) in enumerate(zip(net["W"], net["b"])):
-            x = [sum(xi * w for xi, w in zip(x, col)) + bj for col, bj in zip(zip(*W), b)]
-            if i < len(net["W"]) - 1:
-                x = [max(0.0, v) for v in x]
-        if self.kind == "label":
-            top = max(x)
-            e = [math.exp(v - top) for v in x]
-            x = [v / sum(e) for v in e]
-        return x
-
-    def pick(self, state, allowed):
-        outs = [self._out(n, state) for n in self.nets]
-        mean = [sum(col) / len(col) for col in zip(*outs)]
-        options = [m for m in allowed if m]
-        if not options:
-            return 0, "no other move allowed"
-        move = max(options, key=lambda m: mean[m])
-        unit = "probability" if self.kind == "label" else "predicted gain"
-        why = f"{NAMES[move]}: {unit} {mean[move]:+.3f} (threshold {self.threshold})"
-        if self.kind == "label" and move != max(range(len(mean)), key=lambda m: mean[m]):
-            return 0, "most likely move not allowed; " + why
-        return (move, why) if mean[move] >= self.threshold else (0, "below threshold; " + why)
+    def estimate(self, state, move):
+        """(mean gain, standard error, count) of `move` among the k nearest judged turns where it was allowed."""
+        g = [self.gains[i][move] for _, i in self._nearest(state) if move in self.gains[i]]
+        return (*self._stats(g), len(g)) if len(g) >= 3 else None
 
 
 def load(settings=HERE / "learn" / "head.json"):
+    """Melon from its settings file, or None when the file is missing."""
     settings = Path(settings)
     if not settings.exists():
         return None
     s = json.loads(settings.read_text())
-    if s["kind"] == "memory":
-        return Memory(HERE / "learn" / "cases.db", s["k"], s["agree"], s["reach"], s.get("last", True), s.get("grouped", False))
-    return Net(s["kind"], s["threshold"], s["nets"])
+    return Melon(s["dbs"], s["k"], s["z"], s["margin"], s["weights"])
